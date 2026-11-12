@@ -21,6 +21,8 @@
       .\turing\turing_run.ps1 -NoWait      submit and return; download later with -Download
       .\turing\turing_run.ps1 -Time 03:00:00   ask for a shorter job (default 6 h, the cluster maximum)
       .\turing\turing_run.ps1 -NoReservation   submit without --reservation=cs3406 (if the reservation has expired)
+      .\turing\turing_run.ps1 -Phase2           phase 2 study (tiered cache + kernel), 5 chained 6-hour jobs
+      .\turing\turing_run.ps1 -Phase2 -Chain 6  ... or any number of chained jobs (each starts when the last ends)
 #>
 param(
     [string]$User = "",
@@ -35,7 +37,9 @@ param(
     [switch]$Download,
     [switch]$Cancel,
     [switch]$NoWait,
-    [switch]$NoReservation
+    [switch]$NoReservation,
+    [switch]$Phase2,
+    [int]$Chain = 0
 )
 $ErrorActionPreference = "Continue"   # native tools report through exit codes
 $OutputEncoding = New-Object System.Text.UTF8Encoding $false
@@ -98,20 +102,33 @@ done
 L=`$(ls -t logs/job_*.out 2>/dev/null | head -1); [ -n "`$L" ] && { echo "--- last lines of `$L ---"; tail -n 15 "`$L"; }
 "@
 }
-function Get-Results {
+function Get-Results([switch]$Soft) {
     Say "Packing results on Turing"
-    Remote "cd ~/$RemoteDir && rm -f ~/kv_results.tgz && mkdir -p results logs && tar -czf ~/kv_results.tgz --exclude='*.sqlite' results logs model_revision.lock && ls -lh ~/kv_results.tgz | awk '{print `$5}'"
-    if ($LASTEXITCODE -ne 0) { Fail "could not pack results on Turing (home folder full? check 'quota -s' / 'df -h ~' there)" }
+    Remote "cd ~/$RemoteDir && rm -f /tmp/kv_res_team20.tgz && mkdir -p results logs && { tar -czf /tmp/kv_res_team20.tgz --warning=no-file-changed --exclude='*.sqlite' --exclude='*.png' --exclude='*.nsys-rep' --exclude='*.ncu-rep' results logs model_revision.lock; [ `$? -le 1 ]; } && ls -lh /tmp/kv_res_team20.tgz | awk '{print `$5}'"
+    if ($LASTEXITCODE -ne 0) {
+        if ($Soft) { Write-Host "[warn] could not pack results now; will retry later" -ForegroundColor DarkYellow; return }
+        Fail "could not pack results on Turing (home folder full? check 'quota -s' / 'df -h ~' there)"
+    }
     $stamp = Get-Date -Format "yyyy-MM-dd_HHmm"
     $dest = Join-Path $Root "turing_results\$stamp"
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     Say "Downloading to $dest"
-    & scp @SshOpts "${Target}:kv_results.tgz" (Join-Path $dest "kv_results.tgz")
-    if ($LASTEXITCODE -ne 0) { Fail "download failed; run again with -Download" }
+    & scp @SshOpts "${Target}:/tmp/kv_res_team20.tgz" (Join-Path $dest "kv_results.tgz")
+    if ($LASTEXITCODE -ne 0) {
+        if ($Soft) { Write-Host "[warn] download failed; will retry later" -ForegroundColor DarkYellow; return }
+        Fail "download failed; run again with -Download"
+    }
     & tar -xzf (Join-Path $dest "kv_results.tgz") -C $dest
     Remove-Item (Join-Path $dest "kv_results.tgz")
-    Remote "rm -f ~/kv_results.tgz" | Out-Null
+    Remote "rm -f /tmp/kv_res_team20.tgz" | Out-Null
     Write-Host "[ok] results in $dest" -ForegroundColor Green
+    $bundle = Join-Path $dest "results\p2_bundle.tgz"
+    if (Test-Path $bundle) {
+        & tar -xzf $bundle -C (Join-Path $dest "results")
+        Write-Host "[ok] phase 2 raw results unpacked to $(Join-Path $dest 'results\p2')"
+    }
+    $p2r = Join-Path $dest "results\phase2_report\phase2_overview.md"
+    if (Test-Path $p2r) { Write-Host "Phase 2 summary: $p2r" -ForegroundColor Green }
     $ov = Join-Path $dest "results\combined\overview.md"
     if (Test-Path $ov) { Write-Host "Start with: $ov" }
 }
@@ -151,36 +168,53 @@ if ($JobId) {
     $min += $days * 1440
     if ($min -lt 30) { Fail "Time $Time is too short; use at least 00:30:00 (first job also installs everything)" }
     $res = if ($NoReservation) { "" } else { "--reservation=$Reservation" }
-    $sb = "cd ~/$RemoteDir && sbatch --parsable --job-name=kv_evict --time=$Time --partition=$Partition $res " +
-          "--nodelist=$Node --gres=gpu:1 --mem-per-cpu=2G -c 15 --account=$Account " +
-          "--export=ALL,JOB_MINUTES=$min turing/job_eviction.sh"
-    Say "Submitting ($Time on $Node)"
-    $out = Remote $sb
-    if ($LASTEXITCODE -ne 0 -or -not $out) {
-        Fail "sbatch refused the job: $out`nIf the time limit is too long, try e.g. -Time 04:00:00; if the reservation is gone, add -NoReservation."
+    $script = if ($Phase2) { "turing/job_phase2.sh" } else { "turing/job_eviction.sh" }
+    $count = if ($Chain -gt 0) { $Chain } elseif ($Phase2) { 5 } else { 1 }
+    Say "Submitting $count job(s) of $Time on $Node ($script)"
+    $prev = ""
+    for ($i = 1; $i -le $count; $i++) {
+        $dep = if ($prev) { "--dependency=afterany:$prev" } else { "" }
+        $sb = "cd ~/$RemoteDir && sbatch --parsable --job-name=kv_evict --time=$Time --partition=$Partition $res $dep " +
+              "--nodelist=$Node --gres=gpu:1 --mem-per-cpu=2G -c 15 --account=$Account " +
+              "--export=ALL,JOB_MINUTES=$min $script"
+        $out = Remote $sb
+        if ($LASTEXITCODE -ne 0 -or -not $out) {
+            Fail "sbatch refused job ${i}: $out`nIf the time limit is too long, try e.g. -Time 04:00:00; if the reservation is gone, add -NoReservation."
+        }
+        $prev = ($out | Select-Object -Last 1).Trim().Split(";")[0]
+        if ($i -eq 1) { $JobId = $prev }
+        Write-Host "[ok] job $i of $count submitted: $prev" -ForegroundColor Green
     }
-    $JobId = ($out | Select-Object -Last 1).Trim().Split(";")[0]
-    Write-Host "[ok] job $JobId submitted. It runs on Turing even if you close this window." -ForegroundColor Green
+    Write-Host "Jobs run one after another on Turing even if you close this window." -ForegroundColor Green
 }
 if ($NoWait) { Write-Host "Check later with -Status; download with -Download."; exit 0 }
 
-# ---------- 4. wait, then download ----------
-Say "Waiting for job $JobId (Ctrl+C stops waiting only; the job keeps running)"
-$lastLine = ""
+# ---------- 4. wait for every queued kv_evict job; download after each one finishes ----------
+Say "Waiting for the job chain (Ctrl+C stops waiting only; the jobs keep running)"
+$lastLine = ""; $running = ""; $lastJob = $JobId
 while ($true) {
-    $state = Remote "squeue -h -j $JobId -o '%T %M %L %R'"
-    if ($LASTEXITCODE -ne 0) {     # network/ssh hiccup or slurm busy: do not mistake it for "job finished"
+    $q = Remote "squeue -h -u `$USER -n kv_evict -o '%i %T %M %L %R'"
+    if ($LASTEXITCODE -ne 0) {     # network/ssh hiccup or slurm busy: do not mistake it for "jobs finished"
         Write-Host ("{0}  (could not reach Turing/SLURM; retrying in 60 s)" -f (Get-Date -Format "HH:mm")) -ForegroundColor DarkYellow
         Start-Sleep -Seconds 60; continue
     }
-    if (-not $state) { break }
-    $tail = Remote "tail -n 1 ~/$RemoteDir/logs/job_$JobId.out 2>/dev/null"
-    $line = "{0}  {1}" -f (Get-Date -Format "HH:mm"), ($state | Select-Object -First 1)
-    Write-Host $line
-    if ($tail -and "$tail" -ne $lastLine) { Write-Host "    $tail" -ForegroundColor DarkGray; $lastLine = "$tail" }
+    if (-not $q) { break }
+    $lines = @($q)
+    $run = ($lines | Where-Object { $_ -match "RUNNING" } | Select-Object -First 1)
+    $now = if ($run) { ($run -split "\s+")[0] } else { "" }
+    if ($running -and $now -ne $running) {
+        Write-Host "Job $running finished; downloading what is ready so far" -ForegroundColor Cyan
+        Get-Results -Soft
+    }
+    if ($now) { $running = $now; $lastJob = $now }
+    Write-Host ("{0}  {1} job(s) left; {2}" -f (Get-Date -Format "HH:mm"), $lines.Count, ($lines | Select-Object -First 1))
+    if ($running) {
+        $tail = Remote "tail -n 1 ~/$RemoteDir/logs/job_$running.out 2>/dev/null"
+        if ($tail -and "$tail" -ne $lastLine) { Write-Host "    $tail" -ForegroundColor DarkGray; $lastLine = "$tail" }
+    }
     Start-Sleep -Seconds 60
 }
-Say "Job $JobId ended"
-Remote "sacct -n -X -j $JobId -o State,ExitCode,Elapsed,MaxRSS 2>/dev/null | head -1 | sed 's/^/slurm state: /'; tail -n 25 ~/$RemoteDir/logs/job_$JobId.out 2>/dev/null | tr '\r' '\n' | tail -n 25; echo '--- disk ---'; quota -s 2>/dev/null | tail -n 3; df -h ~ | tail -1"
+Say "All jobs ended"
+Remote "sacct -n -X -j $lastJob -o State,ExitCode,Elapsed,MaxRSS 2>/dev/null | head -1 | sed 's/^/slurm state: /'; tail -n 25 ~/$RemoteDir/logs/job_$lastJob.out 2>/dev/null | tr '\r' '\n' | tail -n 25; echo '--- disk ---'; df -h ~ | tail -1"
 Get-Results
 Write-Host "`nIf any run above says complete=False, run this script again to continue." -ForegroundColor Yellow

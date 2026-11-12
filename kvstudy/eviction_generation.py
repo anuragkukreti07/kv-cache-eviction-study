@@ -35,6 +35,11 @@ def _forward(model, ids, cache, compress=True, **kwargs):
         with scoped_h2o_attention(model, cache):
             return model(input_ids=ids, position_ids=position_ids, attention_mask=mask,
                          past_key_values=cache, use_cache=True, **kwargs)
+    if cache.spec.policy in ("uniform", "tiered"):
+        from kvstudy.tiered import scoped_tiered_attention
+        with scoped_tiered_attention(model, cache):
+            return model(input_ids=ids, position_ids=position_ids, attention_mask=None,
+                         past_key_values=cache, use_cache=True, **kwargs)
     if cache.spec.policy == "snapkv":
         from kvstudy.perhead import scoped_snapkv_attention
         with scoped_snapkv_attention(model, cache):
@@ -55,7 +60,7 @@ def _positions(cache):
 
 
 @torch.no_grad()
-def evicting_generate(model, input_ids, max_new, dev, spec, prefill_chunk=256, eos_ids=None):
+def evicting_generate(model, input_ids, max_new, dev, spec, prefill_chunk=256, eos_ids=None, probe_positions=None):
     """Return CUDA timings plus physical cache accounting; no local GPU required to import."""
     dev = torch.device(dev)
     _validate(model, input_ids, dev, prefill_chunk)
@@ -86,6 +91,7 @@ def evicting_generate(model, input_ids, max_new, dev, spec, prefill_chunk=256, e
     prefill_peak_reserved = torch.cuda.max_memory_reserved(dev)
     prefill_cache = cache.summary()
     prefill_positions = _positions(cache)
+    probe_bits = cache.position_bits(probe_positions) if probe_positions and hasattr(cache, "position_bits") else None
     torch.cuda.reset_peak_memory_stats(dev)
     tokens, steps = [nxt], []
     for _ in range(max_new - 1):
@@ -108,7 +114,7 @@ def evicting_generate(model, input_ids, max_new, dev, spec, prefill_chunk=256, e
                 decode_step_ms=steps,
                 decode_tok_s=(input_ids.shape[0] * len(steps) * 1000 / sum(steps)) if steps else None,
                 generated_tokens=len(tokens) * input_ids.shape[0],
-                cache=cache.summary(), prefill_cache=prefill_cache,
+                cache=cache.summary(), prefill_cache=prefill_cache, probe_bits=probe_bits,
                 retained_positions=_positions(cache), prefill_retained_positions=prefill_positions,
                 peak_allocated_bytes=max(prefill_mem["peak"], mem["peak"]),
                 steady_allocated_bytes=mem["alloc"],

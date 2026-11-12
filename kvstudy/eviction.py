@@ -7,7 +7,8 @@ from transformers import DynamicCache
 from transformers.cache_utils import Cache, DynamicLayer
 
 
-POLICIES = {"full", "recent", "sink_window", "h2o", "random", "knorm", "snapkv"}
+POLICIES = {"full", "recent", "sink_window", "h2o", "random", "knorm", "snapkv", "uniform", "tiered"}
+QUANT_POLICIES = {"uniform", "tiered"}
 PER_HEAD_POLICIES = {"random", "knorm", "snapkv"}
 
 
@@ -19,6 +20,14 @@ class EvictionSpec:
     seed: int = 0               # random policy
     snapkv_window: int = 32     # snapkv: observation window (last prompt tokens)
     snapkv_kernel: int = 5      # snapkv: 1-D average-pool kernel over token scores
+    # uniform / tiered (simulated low-bit caches, kvstudy.tiered)
+    bits: int | None = None     # uniform: bits of every page
+    tiers: tuple = ()           # tiered: ((bits, share), ...) highest first; the rest is low_bits
+    low_bits: int = 2
+    cap: float | None = None    # optional byte cap as a fraction of FP16; lowest pages are deleted
+    signal: str = "attn"        # attn | knorm | recency | random
+    page: int = 32
+    residual: int = 32
 
     def __post_init__(self):
         if self.policy not in POLICIES:
@@ -34,6 +43,26 @@ class EvictionSpec:
             raise ValueError("sink_tokens must leave at least one recent-token slot")
         if self.policy == "full" and self.budget_tokens is not None:
             raise ValueError("full policy requires budget_tokens=None")
+        if self.policy in QUANT_POLICIES:
+            from kvstudy.tiered import SIGNALS
+            if self.budget_tokens is not None:
+                raise ValueError("uniform/tiered caches are sized by bits, not budget_tokens")
+            if self.policy == "uniform" and self.bits not in (2, 3, 4, 8):
+                raise ValueError("uniform requires bits in 2, 3, 4, 8")
+            if self.policy == "tiered":
+                bits = [b for b, _ in self.tiers]
+                if not self.tiers or any(b not in (16, 8, 4, 3) for b in bits) or bits != sorted(bits, reverse=True):
+                    raise ValueError("tiers must list (bits, share) from high to low precision, bits in 16/8/4/3")
+                if any(not 0 <= s <= 1 for _, s in self.tiers) or sum(s for _, s in self.tiers) > 1 + 1e-9:
+                    raise ValueError("tier shares must lie in [0, 1] and sum to at most 1")
+                if self.low_bits not in (2, 3, 4, 8) or self.low_bits >= min(bits):
+                    raise ValueError("low_bits must be below every listed tier")
+            if self.signal not in SIGNALS:
+                raise ValueError(f"signal must be one of {sorted(SIGNALS)}")
+            if self.cap is not None and not 0 < self.cap <= 1:
+                raise ValueError("cap must be a fraction in (0, 1]")
+            if self.page < 16 or self.residual < 1:
+                raise ValueError("page must be >= 16 tokens and residual positive")
 
 
 def _keep_indices(positions, spec):
@@ -96,6 +125,9 @@ class EvictionDynamicCache(DynamicCache):
         if spec.policy == "h2o":
             from kvstudy.h2o import H2OLayer
             layer_class = H2OLayer
+        elif spec.policy in QUANT_POLICIES:
+            from kvstudy.tiered import TieredLayer
+            layer_class = TieredLayer
         elif spec.policy in PER_HEAD_POLICIES:
             from kvstudy.perhead import PerHeadLayer
             layer_class = PerHeadLayer
@@ -118,6 +150,8 @@ class EvictionDynamicCache(DynamicCache):
         if self.spec.policy == "h2o":
             # The custom backend creates causal masks from each layer's own positions.
             return None
+        if self.spec.policy in QUANT_POLICIES:
+            return None   # the tiered backend builds its own count-only mask
         if self.spec.policy in PER_HEAD_POLICIES:
             # Every layer keeps the same number of tokens, all older than this chunk: a count-only mask.
             from kvstudy.perhead import count_mask
@@ -173,8 +207,35 @@ class EvictionDynamicCache(DynamicCache):
                           position_diagnostics="layer_zero_union_over_heads")
             if self.spec.policy == "snapkv":
                 result.update(snapkv_window=self.spec.snapkv_window, snapkv_kernel=self.spec.snapkv_kernel)
+        if self.spec.policy in QUANT_POLICIES:
+            units = [layer.token_units() for layer in self.layers]
+            seen = max(1, self.seen_tokens)
+            hist = {}
+            for layer in self.layers:
+                if layer.page_bits is not None:
+                    for bits in torch.unique(layer.page_bits).tolist():
+                        hist[str(int(bits))] = hist.get(str(int(bits)), 0) + int((layer.page_bits == bits).sum())
+            total = sum(hist.values()) or 1
+            result.update(algorithm_label=self.spec.policy, bits=self.spec.bits, tiers=[list(t) for t in self.spec.tiers],
+                          low_bits=self.spec.low_bits, cap=self.spec.cap, signal=self.spec.signal,
+                          page=self.spec.page, residual=self.spec.residual,
+                          bytes_ratio=(sum(units) / len(units) / seen) if units else None,
+                          page_bits_share={k: v / total for k, v in sorted(hist.items())},
+                          deleted_pages=sum(layer.deleted_pages for layer in self.layers),
+                          requantized_pages=sum(layer.requantized_pages for layer in self.layers),
+                          storage_note="simulated: values rounded as packed, stored in FP16; bytes_ratio counts bits")
         return result
 
+    def position_bits(self, positions):
+        """Share of (layer, head) copies of the given positions stored at each precision; -1 = deleted."""
+        if self.spec.policy not in QUANT_POLICIES:
+            return None
+        counts = {}
+        for layer in self.layers:
+            for bits, c in layer.bits_of(positions).items():
+                counts[bits] = counts.get(bits, 0) + c
+        total = sum(counts.values()) or 1
+        return {str(k): v / total for k, v in sorted(counts.items())}
 
 
 def make_cache(spec):

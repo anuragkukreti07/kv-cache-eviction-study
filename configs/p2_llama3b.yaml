@@ -1,0 +1,172 @@
+# Phase 2 grid (unsloth/Llama-3.2-3B-Instruct): eviction vs uniform quantization vs tiered precision at matched bytes.
+# Bytes are counted from bit widths (kvstudy.quant.token_cost): INT8 0.5625, INT4 0.3125, INT3 0.25, INT2 0.1875 of FP16.
+# Eviction ratios are kept-token fractions = byte fractions. Tiered/uniform caches report the measured bytes_ratio.
+# Stages: needle (+ which precision held the code), ppl, followup (second question on the same cache), ruler.
+run_name: p2_llama3b
+model: unsloth/Llama-3.2-3B-Instruct
+revision: 006f5dcd1393c3add266de40994ba96225e9689d
+model_family: llama
+fallback_models: []
+dtype: float16
+attn: sdpa
+attn_patch: true
+vram_fraction: 0.9
+device: cuda
+seed: 0
+model_check: false
+context_priority: [4096, 16384, 30720, 32768]
+sweep:
+  contexts: [4096]
+  batches: [1]
+  decode_tokens: 8
+  trials: 1
+needle:
+  contexts: [4096, 16384, 30720]
+  depths: [0.0, 0.25, 0.5, 0.75, 1.0]
+  samples: 6
+  max_new_tokens: 20
+ppl:
+  lengths: [4096, 16384, 32768]
+  segments: 2
+  chunk: 256
+  bos: true
+followup:
+  contexts: [4096, 16384]
+  pairs:
+  - [0.2, 0.6]
+  - [0.6, 0.2]
+  - [0.3, 0.8]
+  - [0.8, 0.3]
+  samples: 4
+  max_new_tokens: 20
+  methods: [full_fp16, snapkv_style_r0.25, snapkv_style_r0.125, sink_window_r0.25, h2o_style_r0.25, u4, u2, t16_5_4_20_i2,
+    t16_5_i2_cap19, t16_5_i2_cap125]
+ruler:
+  lengths: [4096, 16384]
+  per_task: 10
+  methods: [full_fp16, sink_window_r0.25, h2o_style_r0.25, h2o_style_r0.125, snapkv_style_r0.25, snapkv_style_r0.125, u4,
+    u3, u2, u2_cap125, t16_10_4_30_i2, t16_5_4_20_i2, t16_5_i2_cap19, t16_5_i2_cap125]
+eviction:
+  policies: [sink_window, h2o, snapkv]
+  ratios: [0.5, 0.31, 0.25, 0.19, 0.125]
+  sink_tokens: 4
+  prefill_chunk: 256
+  snapkv_window: 32
+  snapkv_kernel: 5
+phase2:
+  page: 32
+  residual: 32
+  methods:
+  - {name: u8, policy: uniform, bits: 8, nominal_bytes: 0.5625}
+  - {name: u4, policy: uniform, bits: 4, nominal_bytes: 0.3125}
+  - {name: u3, policy: uniform, bits: 3, nominal_bytes: 0.25}
+  - {name: u2, policy: uniform, bits: 2, nominal_bytes: 0.1875}
+  - {name: u2_cap125, policy: uniform, bits: 2, cap: 0.125, signal: attn, nominal_bytes: 0.125}
+  - name: t16_40_i2
+    policy: tiered
+    tiers:
+    - [16, 0.4]
+    low_bits: 2
+    signal: attn
+    nominal_bytes: 0.51
+  - name: t16_10_4_30_i2
+    policy: tiered
+    tiers:
+    - [16, 0.1]
+    - [4, 0.3]
+    low_bits: 2
+    signal: attn
+    nominal_bytes: 0.306
+  - name: t16_10_i2
+    policy: tiered
+    tiers:
+    - [16, 0.1]
+    low_bits: 2
+    signal: attn
+    nominal_bytes: 0.269
+  - name: t16_5_4_20_i2
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    - [4, 0.2]
+    low_bits: 2
+    signal: attn
+    nominal_bytes: 0.253
+  - name: t4_30_i2
+    policy: tiered
+    tiers:
+    - [4, 0.3]
+    low_bits: 2
+    signal: attn
+    nominal_bytes: 0.225
+  - name: t16_5_i2
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    low_bits: 2
+    signal: attn
+    nominal_bytes: 0.228
+  - name: t16_5_i2_cap19
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    low_bits: 2
+    cap: 0.19
+    signal: attn
+    nominal_bytes: 0.19
+  - name: t16_5_i2_cap125
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    low_bits: 2
+    cap: 0.125
+    signal: attn
+    nominal_bytes: 0.125
+  - name: t16_5_4_20_i2_knorm
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    - [4, 0.2]
+    low_bits: 2
+    signal: knorm
+    nominal_bytes: 0.253
+  - name: t16_5_i2_cap19_knorm
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    low_bits: 2
+    cap: 0.19
+    signal: knorm
+    nominal_bytes: 0.19
+  - name: t16_5_4_20_i2_recency
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    - [4, 0.2]
+    low_bits: 2
+    signal: recency
+    nominal_bytes: 0.253
+  - name: t16_5_i2_cap19_recency
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    low_bits: 2
+    cap: 0.19
+    signal: recency
+    nominal_bytes: 0.19
+  - name: t16_5_4_20_i2_random
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    - [4, 0.2]
+    low_bits: 2
+    signal: random
+    nominal_bytes: 0.253
+  - name: t16_5_i2_cap19_random
+    policy: tiered
+    tiers:
+    - [16, 0.05]
+    low_bits: 2
+    cap: 0.19
+    signal: random
+    nominal_bytes: 0.19

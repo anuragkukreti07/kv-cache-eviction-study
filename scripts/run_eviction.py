@@ -74,7 +74,7 @@ def load_experiment_config(path, quick=False):
     return cfg
 
 
-def methods(cfg, context):
+def methods(cfg, context, stage=None):
     label = "full_fp16" if cfg["dtype"] == "float16" else "full_bfloat16"
     base = [dict(method=label, policy="full", ratio=1.0, budget_tokens=None)]
     for ratio in cfg["eviction"]["ratios"]:
@@ -82,6 +82,18 @@ def methods(cfg, context):
             label = METHOD_LABELS.get(policy, policy)
             base.append(dict(method=f"{label}_r{ratio:g}", policy=policy,
                              ratio=ratio, budget_tokens=max(1, int(context * ratio))))
+    for extra in cfg.get("phase2", {}).get("methods", []):
+        base.append(dict(method=extra["name"], policy=extra["policy"], ratio=extra.get("nominal_bytes"),
+                         budget_tokens=None, bits=extra.get("bits"),
+                         tiers=[list(t) for t in extra.get("tiers", [])], low_bits=extra.get("low_bits", 2),
+                         cap=extra.get("cap"), signal=extra.get("signal", "attn")))
+    wanted = cfg.get(stage, {}).get("methods") if stage else None
+    if wanted:
+        known = {m["method"] for m in base}
+        missing = [w for w in wanted if w not in known]
+        if missing:
+            raise ValueError(f"{stage}.methods lists unknown methods {missing}")
+        base = [m for m in base if m["method"] in wanted]
     return base
 
 
@@ -179,8 +191,8 @@ def main():
                          "Not part of the experiment identity, so later calls resume the same results.")
     args = ap.parse_args()
     stages = list(dict.fromkeys(s for group in args.stages for s in group.split(",")))
-    if not stages or any(s not in {"sweep", "needle", "ppl"} for s in stages):
-        ap.error("--stages accepts sweep, needle, ppl")
+    if not stages or any(s not in {"sweep", "needle", "ppl", "followup", "ruler"} for s in stages):
+        ap.error("--stages accepts sweep, needle, ppl, followup, ruler")
     if args.minutes <= 0:
         ap.error("--minutes must be positive")
     cfg = load_experiment_config(args.config, args.quick)
@@ -193,7 +205,8 @@ def main():
     from kvstudy.modelio import clean, is_oom, load_model
     from kvstudy.families import prefix_token_id
     from kvstudy import attention
-    from kvstudy.workloads.needle import NeedleBuilder
+    from kvstudy.workloads.needle import NeedleBuilder, FIXED_DATE
+    from kvstudy.modelio import _logits_kw
     from kvstudy.workloads.text import filler_text, perplexity_text
 
     started = time.monotonic()
@@ -210,11 +223,20 @@ def main():
         raise RuntimeError("Loaded model revision differs from the configured SHA")
     prefix = prefix_token_id(tok, model.config) if cfg["ppl"].get("bos", True) else None
     prefix_source = ("tokenizer" if tok.bos_token_id is not None else "model_config") if prefix is not None else "none"
-    text, source = filler_text(cfg) if "needle" in stages else (None, None)
+    text, source = filler_text(cfg) if ("needle" in stages or "followup" in stages) else (None, None)
     ppl_text, ppl_source = perplexity_text(cfg) if "ppl" in stages else (None, None)
     if "ppl" in stages and ppl_text is None:
         raise RuntimeError("Perplexity text unavailable; provide text_file or cache WikiText-2")
     builder = NeedleBuilder(tok, text, cfg["seed"]) if text else None
+    fbuilder = None
+    if "followup" in stages:
+        from kvstudy.followup import FollowupBuilder, run_followup
+        fbuilder = FollowupBuilder(tok, text, cfg["seed"])
+    ruler_rows = {}
+    if "ruler" in stages:
+        from kvstudy.workloads import ruler as ruler_mod
+        for length in cfg["ruler"]["lengths"]:
+            ruler_rows[length] = ruler_mod.load_rows(length, cfg["ruler"]["per_task"], cfg["seed"])
     all_ids = tok(ppl_text, add_special_tokens=False, return_tensors="pt").input_ids[0] if ppl_text else None
     if all_ids is not None and any(len(all_ids) < n - int(prefix is not None) for n in cfg["ppl"]["lengths"]):
         raise ValueError("Perplexity text is shorter than a requested evaluation window")
@@ -228,6 +250,9 @@ def main():
                     environment=dict(torch=torch.__version__, transformers=transformers.__version__,
                                      gpu=props.name, total_memory=props.total_memory,
                                      capability=list(torch.cuda.get_device_capability(dev))),
+                    ruler=dict(lengths=cfg.get("ruler", {}).get("lengths"),
+                               rows_sha={str(k): digest([(r["task"], r["question"], r["answer"]) for r in v])
+                                         for k, v in ruler_rows.items()}) if ruler_rows else None,
                     dataset=dict(needle_source=source, needle_sha=hashlib.sha256(text.encode()).hexdigest() if text else None,
                                  ppl_source=ppl_source, ppl_sha=hashlib.sha256(ppl_text.encode()).hexdigest() if ppl_text else None),
                     timing_mode="chunked_prefill_matched", memory_mode="persistent_cache_plus_metadata_and_allocator_peaks")
@@ -245,7 +270,7 @@ def main():
         raise ValueError("Saved result rows do not match the manifest fingerprint")
     interrupted = False
     stage_limits = {}
-    weights = {"sweep": 0.50, "needle": 0.30, "ppl": 0.20}
+    weights = {"sweep": 0.50, "needle": 0.30, "ppl": 0.20, "followup": 0.2, "ruler": 0.3}
     remaining = max(0, deadline - time.monotonic())
     total_weight = sum(weights[s] for s in stages)
     allotments = {s: remaining * (0.95 if args.profile else 1.0) * weights[s] / total_weight for s in stages}
@@ -257,9 +282,16 @@ def main():
 
     def spec_for(m):
         ev = cfg["eviction"]
+        p2 = cfg.get("phase2", {})
+        extra = {}
+        if m["policy"] in ("uniform", "tiered"):
+            extra = dict(bits=m.get("bits"), tiers=tuple(tuple(t) for t in m.get("tiers", [])),
+                         low_bits=m.get("low_bits", 2), cap=m.get("cap"), signal=m.get("signal", "attn"),
+                         page=p2.get("page", 32), residual=p2.get("residual", 32))
         return EvictionSpec(policy=m["policy"], budget_tokens=m["budget_tokens"],
                             sink_tokens=ev["sink_tokens"], seed=cfg["seed"],
-                            snapkv_window=ev.get("snapkv_window", 32), snapkv_kernel=ev.get("snapkv_kernel", 5))
+                            snapkv_window=ev.get("snapkv_window", 32), snapkv_kernel=ev.get("snapkv_kernel", 5),
+                            **extra)
 
     def perform(stage, coordinates, method, run):
         nonlocal interrupted
@@ -291,9 +323,10 @@ def main():
         attempted[stage] += 1
         print(f"[{stage}] {method['method']} {coordinates}: {row['status']}", flush=True)
 
-    def generation(ids, spec, count, stop=None):
+    def generation(ids, spec, count, stop=None, probe=None):
         result = evicting_generate(model, ids, count, dev, spec,
-                                      prefill_chunk=cfg["eviction"]["prefill_chunk"], eos_ids=stop)
+                                      prefill_chunk=cfg["eviction"]["prefill_chunk"], eos_ids=stop,
+                                      probe_positions=probe)
         return result
 
     # ---- priority-ordered schedule -------------------------------------------------------------------
@@ -303,7 +336,7 @@ def main():
     order = cfg.get("context_priority") or []
     def ctx_rank(context):
         return order.index(context) if context in order else len(order) + context / 1e6
-    stage_rank = {"needle": 0, "ppl": 1, "sweep": 2}
+    stage_rank = {"needle": 0, "ppl": 1, "sweep": 2, "followup": 3, "ruler": 4}
     plan = []
     if "needle" in stages:
         ne = cfg["needle"]
@@ -326,6 +359,19 @@ def main():
                 for batch in sw["batches"]:
                     plan.append(((trial, ctx_rank(context), stage_rank["sweep"], batch), "sweep",
                                  dict(context=context, batch=batch, trial=trial)))
+    if "followup" in stages:
+        fu = cfg["followup"]
+        for sample in range(fu["samples"]):
+            for context in fu["contexts"]:
+                for pair, (da, db) in enumerate(fu["pairs"]):
+                    plan.append(((sample, ctx_rank(context), stage_rank["followup"], pair), "followup",
+                                 dict(context=context, depth_a=da, depth_b=db, sample=sample)))
+    if "ruler" in stages:
+        for length, rows in ruler_rows.items():
+            tasks = sorted({r["task"] for r in rows})
+            for row in rows:
+                plan.append(((row["sample"], ctx_rank(length), stage_rank["ruler"], tasks.index(row["task"])), "ruler",
+                             dict(context=length, task=row["task"], sample=row["sample"], row=row)))
     plan.sort(key=lambda item: item[0])
     skipped_by_round = 0
     needle_cache = {}
@@ -341,17 +387,17 @@ def main():
     for sort_key, stage, info in plan:
         if sort_key[0] >= args.max_round:
             skipped_by_round += 1
-            expected[stage] += len(methods(cfg, info["context"]))
+            expected[stage] += len(methods(cfg, info["context"], stage))
             continue
         context = info["context"]
         if stage == "needle":
             ne = cfg["needle"]
             depth, sample = info["depth"], info["sample"]
-            for method in methods(cfg, context):
+            for method in methods(cfg, context, "needle"):
                 def needle(spec, context=context, depth=depth, sample=sample):
                     case, prompt_hash = needle_case(context, depth, sample)
                     ids = torch.tensor([case["ids"]], device=dev)
-                    result = generation(ids, spec, ne["max_new_tokens"], eos)
+                    result = generation(ids, spec, ne["max_new_tokens"], eos, probe=case["answer_positions"])
                     answer = tok.decode(result.pop("tokens")[0], skip_special_tokens=True)
                     retained = result.pop("prefill_retained_positions", None)
                     phase = "prefill" if retained is not None else "end_of_generation"
@@ -376,7 +422,7 @@ def main():
             if prefix is not None:
                 window = torch.cat([torch.tensor([prefix]), window])
             window_sha = digest(window.tolist())
-            for method in methods(cfg, context):
+            for method in methods(cfg, context, "ppl"):
                 def ppl(spec, window=window, context=context, window_sha=window_sha):
                     result = eviction_nll(model, window.unsqueeze(0).to(dev), pp["chunk"], spec)
                     result.pop("retained_positions", None)
@@ -389,10 +435,33 @@ def main():
                         raise ValueError("Perplexity overflow")
                     return result
                 perform("ppl", dict(context=context, batch=1, segment=segment), method, ppl)
+        elif stage == "followup":
+            fu = cfg["followup"]
+            for method in methods(cfg, context, "followup"):
+                def followup(spec, info=info):
+                    case = fbuilder.build(info["context"], info["depth_a"], info["depth_b"], info["sample"])
+                    return run_followup(model, tok, case, fbuilder.turn2, spec, cfg["eviction"]["prefill_chunk"],
+                                        fu["max_new_tokens"], eos, _logits_kw(model))
+                perform("followup", dict(context=context, batch=1, depth_a=info["depth_a"], depth_b=info["depth_b"],
+                                         sample=info["sample"]), method, followup)
+        elif stage == "ruler":
+            row = info["row"]
+            for method in methods(cfg, context, "ruler"):
+                def ruler_case(spec, row=row):
+                    ids = ruler_mod.prompt_ids(tok, row, FIXED_DATE)
+                    result = generation(torch.tensor([ids], device=dev), spec, row["max_new_tokens"], eos)
+                    answer = tok.decode(result.pop("tokens")[0], skip_special_tokens=True)
+                    for key in ("retained_positions", "prefill_retained_positions", "decode_step_ms"):
+                        result.pop(key, None)
+                    result.update(answer=answer, expected=row["answer"], prompt_tokens=len(ids),
+                                  score=ruler_mod.score(row["task"], answer, row["answer"]))
+                    return result
+                perform("ruler", dict(context=context, batch=1, task=row["task"], sample=row["sample"]),
+                        method, ruler_case)
         else:
             sw = cfg["sweep"]
             batch, trial = info["batch"], info["trial"]
-            for method in methods(cfg, context):
+            for method in methods(cfg, context, "sweep"):
                 def sweep(spec, context=context, batch=batch, method=method):
                     ids = timing_ids(cfg, model.config.vocab_size, batch, context).to(dev)
                     warm_key = method["method"]
