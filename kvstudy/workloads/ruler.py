@@ -115,6 +115,35 @@ def load_rows(length, per_task, seed=0, cache_dir=None):
     return rows
 
 
+# Phase 2c, "probe" mode: a fixed, question-independent instruction placed between the context and the question, so
+# the observation window that scores the cache is a generic task guide (the meta-query idea of TaskPress and the
+# pseudo-query idea of Lookahead Q-Cache), not the real question. Every method in a probe-mode run sees it.
+PROBE = ("\n\nBefore any question is asked, keep in mind every specific name, number, code, word list and "
+         "key-value fact stated in the text above.")
+MODES = ("aware", "agnostic", "probe")
+
+
+def prompt_split(tok, row, date_string=None, mode="agnostic"):
+    """(ids, split): the prompt and the index of its first question token. In "agnostic" mode the prompt is exactly
+    the question-aware one (same tokens); only the compression point moves to `split`. In "probe" mode PROBE is
+    inserted before the question and the split falls after it."""
+    if mode not in ("agnostic", "probe"):
+        raise ValueError("prompt_split modes: agnostic, probe")
+    kw = {"date_string": date_string} if date_string else {}
+    content = row["context"] + (PROBE if mode == "probe" else "") + row["question"]
+    text = tok.apply_chat_template([{"role": "user", "content": content}], add_generation_prompt=True,
+                                   tokenize=False, **kw) + row["answer_prefix"]
+    # chat templates may trim the message (Llama 3 does), so search for the question without its outer whitespace
+    question = row["question"].strip()
+    at = text.rfind(question) if question else -1
+    if at <= 0:
+        raise ValueError("question not found in the rendered prompt")
+    enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
+    ids, offsets = enc.input_ids, enc.offset_mapping
+    split = next(i for i, (_, end) in enumerate(offsets) if end > at)   # first token that reaches into the question
+    return ids, split
+
+
 def prompt_ids(tok, row, date_string=None):
     kw = {"date_string": date_string} if date_string else {}
     text = tok.apply_chat_template([{"role": "user", "content": row["context"] + row["question"]}],

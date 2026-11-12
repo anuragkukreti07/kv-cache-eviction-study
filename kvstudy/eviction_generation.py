@@ -60,8 +60,12 @@ def _positions(cache):
 
 
 @torch.no_grad()
-def evicting_generate(model, input_ids, max_new, dev, spec, prefill_chunk=256, eos_ids=None, probe_positions=None):
-    """Return CUDA timings plus physical cache accounting; no local GPU required to import."""
+def evicting_generate(model, input_ids, max_new, dev, spec, prefill_chunk=256, eos_ids=None, probe_positions=None,
+                      compress_at=None):
+    """Return CUDA timings plus physical cache accounting; no local GPU required to import.
+
+    compress_at (phase 2c, query-agnostic): compress once the first `compress_at` prompt tokens (the context) are read,
+    then read the rest (the question) without compressing, so question-aware scorers cannot see the question."""
     dev = torch.device(dev)
     _validate(model, input_ids, dev, prefill_chunk)
     if max_new < 1:
@@ -76,12 +80,17 @@ def evicting_generate(model, input_ids, max_new, dev, spec, prefill_chunk=256, e
     start = time.perf_counter()
     if nvtx:
         torch.cuda.nvtx.range_push("prefill")
-    for offset in range(0, input_ids.shape[1], prefill_chunk):
-        last_chunk = offset + prefill_chunk >= input_ids.shape[1]
-        # snapkv compresses once, when the whole prompt (including the question) has been read
-        out = _forward(model, input_ids[:, offset:offset + prefill_chunk], cache, compress=last_chunk, **kw)
-        nxt = out.logits[:, -1, :].argmax(-1, keepdim=True)
-        del out
+    n_prompt = input_ids.shape[1]
+    if compress_at is not None and not 0 < compress_at < n_prompt:
+        raise ValueError("compress_at must split the prompt into a nonempty context and a nonempty question")
+    segments = [(0, n_prompt, True)] if compress_at is None else [(0, compress_at, True), (compress_at, n_prompt, False)]
+    for seg_start, seg_end, compress_seg in segments:
+        for offset in range(seg_start, seg_end, prefill_chunk):
+            end = min(offset + prefill_chunk, seg_end)
+            # snapkv-style scorers compress once, when the segment ends (the whole prompt, or only the context)
+            out = _forward(model, input_ids[:, offset:end], cache, compress=compress_seg and end == seg_end, **kw)
+            nxt = out.logits[:, -1, :].argmax(-1, keepdim=True)
+            del out
     sync(dev)
     ttft_ms = (time.perf_counter() - start) * 1000
     if nvtx:

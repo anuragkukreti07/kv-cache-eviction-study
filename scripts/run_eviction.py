@@ -327,10 +327,10 @@ def main():
         attempted[stage] += 1
         print(f"[{stage}] {method['method']} {coordinates}: {row['status']}", flush=True)
 
-    def generation(ids, spec, count, stop=None, probe=None):
+    def generation(ids, spec, count, stop=None, probe=None, compress_at=None):
         result = evicting_generate(model, ids, count, dev, spec,
                                       prefill_chunk=cfg["eviction"]["prefill_chunk"], eos_ids=stop,
-                                      probe_positions=probe)
+                                      probe_positions=probe, compress_at=compress_at)
         return result
 
     # ---- priority-ordered schedule -------------------------------------------------------------------
@@ -452,8 +452,15 @@ def main():
             row = info["row"]
             for method in methods(cfg, context, "ruler"):
                 def ruler_case(spec, row=row):
-                    ids = ruler_mod.prompt_ids(tok, row, FIXED_DATE)
-                    result = generation(torch.tensor([ids], device=dev), spec, row["max_new_tokens"], eos)
+                    mode = cfg["ruler"].get("mode", "aware")
+                    split = None
+                    if mode == "aware":
+                        ids = ruler_mod.prompt_ids(tok, row, FIXED_DATE)
+                    else:   # phase 2c: compress before the question is read
+                        ids, split = ruler_mod.prompt_split(tok, row, FIXED_DATE, mode)
+                    result = generation(torch.tensor([ids], device=dev), spec, row["max_new_tokens"], eos,
+                                        compress_at=split)
+                    result["compress_at"] = split
                     answer = tok.decode(result.pop("tokens")[0], skip_special_tokens=True)
                     for key in ("retained_positions", "prefill_retained_positions", "decode_step_ms"):
                         result.pop(key, None)

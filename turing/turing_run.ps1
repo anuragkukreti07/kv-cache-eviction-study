@@ -24,6 +24,7 @@
       .\turing\turing_run.ps1 -Phase2           phase 2 study (tiered cache + kernel), 5 chained 6-hour jobs
       .\turing\turing_run.ps1 -Phase2 -Chain 6  ... or any number of chained jobs (each starts when the last ends)
       .\turing\turing_run.ps1 -Phase2b          phase 2b (question-aware tiers, hybrids, kernel v2), 5 chained jobs
+      .\turing\turing_run.ps1 -Phase2c          phase 2c (query-agnostic compression), 3 chained jobs
 #>
 param(
     [string]$User = "",
@@ -41,6 +42,7 @@ param(
     [switch]$NoReservation,
     [switch]$Phase2,
     [switch]$Phase2b,
+    [switch]$Phase2c,
     [int]$Chain = 0
 )
 $ErrorActionPreference = "Continue"   # native tools report through exit codes
@@ -134,6 +136,11 @@ function Get-Results([switch]$Soft) {
         & tar -xzf $bundle2b -C (Join-Path $dest "results")
         Write-Host "[ok] phase 2b raw results unpacked to $(Join-Path $dest 'results\p2b')"
     }
+    $bundle2c = Join-Path $dest "results\p2c_bundle.tgz"
+    if (Test-Path $bundle2c) {
+        & tar -xzf $bundle2c -C (Join-Path $dest "results")
+        Write-Host "[ok] phase 2c raw results unpacked to $(Join-Path $dest 'results\p2c')"
+    }
     $p2b = Join-Path $dest "results\phase2b_report\phase2_overview.md"
     if (Test-Path $p2b) { Write-Host "Phase 2b summary: $p2b" -ForegroundColor Green }
     $p2r = Join-Path $dest "results\phase2_report\phase2_overview.md"
@@ -177,8 +184,8 @@ if ($JobId) {
     $min += $days * 1440
     if ($min -lt 30) { Fail "Time $Time is too short; use at least 00:30:00 (first job also installs everything)" }
     $res = if ($NoReservation) { "" } else { "--reservation=$Reservation" }
-    $script = if ($Phase2b) { "turing/job_phase2b.sh" } elseif ($Phase2) { "turing/job_phase2.sh" } else { "turing/job_eviction.sh" }
-    $count = if ($Chain -gt 0) { $Chain } elseif ($Phase2b) { 5 } elseif ($Phase2) { 5 } else { 1 }
+    $script = if ($Phase2c) { "turing/job_phase2c.sh" } elseif ($Phase2b) { "turing/job_phase2b.sh" } elseif ($Phase2) { "turing/job_phase2.sh" } else { "turing/job_eviction.sh" }
+    $count = if ($Chain -gt 0) { $Chain } elseif ($Phase2c) { 3 } elseif ($Phase2b) { 5 } elseif ($Phase2) { 5 } else { 1 }
     Say "Submitting $count job(s) of $Time on $Node ($script)"
     $prev = ""
     for ($i = 1; $i -le $count; $i++) {
