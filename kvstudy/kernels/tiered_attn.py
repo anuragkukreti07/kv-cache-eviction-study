@@ -8,6 +8,12 @@ combines all blocks exactly with the log-sum-exp rule (flash-decoding / split-K)
 Key dequantization is folded into the query:  q . (s * c + z) = (q * s) . c + q . z   (s, z per page and channel).
 Value scales are per token and 32-channel group (KIVI layout; kvstudy.quant).
 
+Version 2 (phase 2b, after Nsight showed v1 low-bit pages were limited by load instructions, not DRAM: L1 busy
+68%, DRAM 9%): each packed byte is loaded ONCE as a [P, D/k] tile and expanded to k codes with shifts and a
+reshape (v1 loaded the byte of every channel, k times over), and the bytes are read as 32-bit words; value scales are loaded once per 32-channel group;
+value dequantization runs in FP16; and every precision pool gets its own split size, so a small pool (e.g. the 5%
+FP16 pages of a tier mix) still launches enough blocks to fill the GPU (v1 launched 0.1-0.3 waves for them).
+
 Also here: the naive path (unpack every low-bit page into a dense FP16 copy, then SDPA) and an FP32 reference.
 """
 import math
@@ -69,6 +75,69 @@ if HAVE_TRITON:
                 vs = tl.load(Vs + goff).to(tl.float32)
                 vz = tl.load(Vz + goff).to(tl.float32)
                 v = (vc * vs + vz).to(tl.float16)
+            s = s * sm_scale
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
+            m_i = m_new
+        slot = bh * nsplit_tot + split_base + sp
+        tl.store(Om + slot * GPAD + rg, m_i)
+        tl.store(Ol + slot * GPAD + rg, l_i)
+        tl.store(Oo + slot * GPAD * D + rg[:, None] * D + rd[None, :], acc)
+
+
+if HAVE_TRITON:
+    @triton.jit
+    def _partial_kernel_v2(Q, Kd, Vd, Ks, Kz, Vs, Vz, Tab, Cnt, Om, Ol, Oo,
+                           stride_qb, stride_qh, maxp, nsplit_tot, split_base, pages_per_split, sm_scale,
+                           KVH: tl.constexpr, G: tl.constexpr, GPAD: tl.constexpr, D: tl.constexpr, P: tl.constexpr,
+                           BITS: tl.constexpr, NG: tl.constexpr, PS: tl.constexpr, PB: tl.constexpr,
+                           MASK: tl.constexpr, KPB: tl.constexpr):
+        bh = tl.program_id(0)
+        sp = tl.program_id(1)
+        b = bh // KVH
+        h = bh % KVH
+        cnt = tl.load(Cnt + bh)
+        first = sp * pages_per_split
+        last = tl.minimum(first + pages_per_split, cnt)
+        rg = tl.arange(0, GPAD)
+        rd = tl.arange(0, D)
+        rp = tl.arange(0, P)
+        q = tl.load(Q + b * stride_qb + (h * G + rg)[:, None] * stride_qh + rd[None, :],
+                    mask=(rg < G)[:, None], other=0.0).to(tl.float32)
+        m_i = tl.full([GPAD], float("-inf"), tl.float32)
+        l_i = tl.zeros([GPAD], tl.float32)
+        acc = tl.zeros([GPAD, D], tl.float32)
+        if BITS != 16:
+            PW: tl.constexpr = PS // 4                  # packed 32-bit words per row
+            rw = tl.arange(0, PW)
+            rk = tl.arange(0, KPB)                      # codes per byte
+            rt = tl.arange(0, 4)                        # bytes per word
+            # code of channel k*PS + 4*w + t = (word[w] >> (8*t + BITS*k)) & MASK
+            shifts = (rk[:, None, None] * BITS + rt[None, None, :] * 8)[None, :, :, :]
+            rng = tl.arange(0, NG)
+        for i in range(first, last):
+            pg = tl.load(Tab + bh * maxp + i).to(tl.int64)
+            if BITS == 16:
+                k = tl.load(Kd + pg * P * D + rp[:, None] * D + rd[None, :])
+                v = tl.load(Vd + pg * P * D + rp[:, None] * D + rd[None, :])
+                s = tl.dot(q.to(tl.float16), tl.trans(k))
+            else:
+                kw = tl.load(Kd + pg * P * PW + rp[:, None] * PW + rw[None, :])                    # [P, PW] int32
+                kc = tl.reshape((kw[:, None, :, None] >> shifts) & MASK, [P, D]).to(tl.float16)
+                ks = tl.load(Ks + pg * D + rd).to(tl.float32)
+                kz = tl.load(Kz + pg * D + rd).to(tl.float32)
+                s = tl.dot((q * ks[None, :]).to(tl.float16), tl.trans(kc)) + tl.sum(q * kz[None, :], 1)[:, None]
+                vw = tl.load(Vd + pg * P * PW + rp[:, None] * PW + rw[None, :])
+                vc = tl.reshape((vw[:, None, :, None] >> shifts) & MASK, [P, D]).to(tl.float16)
+                goff = pg * P * NG + rp[:, None] * NG + rng[None, :]
+                vs = tl.load(Vs + goff)                                                           # [P, NG] fp16
+                vz = tl.load(Vz + goff)
+                vs = tl.reshape(tl.broadcast_to(vs[:, :, None], [P, NG, 32]), [P, D])
+                vz = tl.reshape(tl.broadcast_to(vz[:, :, None], [P, NG, 32]), [P, D])
+                v = vc * vs + vz
             s = s * sm_scale
             m_new = tl.maximum(m_i, tl.max(s, 1))
             alpha = tl.exp(m_i - m_new)
@@ -156,8 +225,11 @@ def plan_splits(cache, target_programs=568):
     return max(1, math.ceil(pages / per_bh))
 
 
-def fused_decode(q, cache, sm_scale=None, pages_per_split=None):
-    """q [B, Hq, D] fp16 -> out [B, Hq, D] fp16, reading the tiered cache in one pass."""
+def fused_decode(q, cache, sm_scale=None, pages_per_split=None, version=1, num_warps=4, target_programs=568):
+    """q [B, Hq, D] fp16 -> out [B, Hq, D] fp16, reading the tiered cache in one pass.
+    version 1: the phase-2 kernel, one split size for every pool. version 2: see the module docstring."""
+    if version == 2:
+        return _fused_v2(q, cache, sm_scale, pages_per_split, num_warps, target_programs)
     if not HAVE_TRITON:
         raise RuntimeError("Triton is required for the fused kernel")
     b, hq, d = q.shape
@@ -185,6 +257,47 @@ def fused_decode(q, cache, sm_scale=None, pages_per_split=None):
             KVH=kvh, G=g, GPAD=GP, D=d, P=cache.page, BITS=bits, NG=max(1, d // VALUE_GROUP),
             PS=d if bits >= 8 else d // (8 // bits), PB=d * min(bits, 8) // 8, MASK=(1 << min(bits, 8)) - 1)
         base += splits[bits]
+    return merge(om, ol, oo, b, kvh, g).to(q.dtype)
+
+
+def _fused_v2(q, cache, sm_scale, pages_per_split, num_warps, target_programs):
+    if not HAVE_TRITON:
+        raise RuntimeError("Triton is required for the fused kernel")
+    b, hq, d = q.shape
+    _, kvh, _, _ = cache.shape
+    g = hq // kvh
+    if g > GP:
+        raise ValueError(f"at most {GP} query heads per KV head are supported")
+    if d % 32:
+        raise ValueError("head dim must be a multiple of 32")
+    sm_scale = d ** -0.5 if sm_scale is None else sm_scale
+    bh = b * kvh
+    per_bh = max(1, math.ceil(target_programs / bh))
+    plan = {}
+    for bits, pool in cache.pools.items():
+        maxc = max(1, int(pool.counts.max()))
+        pps = pages_per_split or max(1, math.ceil(maxc / per_bh))      # each pool fills the GPU on its own
+        plan[bits] = (pps, max(1, math.ceil(maxc / pps)))
+    total = sum(n for _, n in plan.values())
+    om = torch.empty(bh, total, GP, device=q.device, dtype=torch.float32)
+    ol = torch.empty_like(om)
+    oo = torch.empty(bh, total, GP, d, device=q.device, dtype=torch.float32)
+    base = 0
+    dummy = torch.empty(1, device=q.device, dtype=torch.float16)
+    for bits, pool in cache.pools.items():
+        pps, nsp = plan[bits]
+        kpb = 1 if bits >= 8 else 8 // bits
+        kd, vd = (pool.kdata, pool.vdata) if bits == 16 else (pool.kdata.view(torch.int32), pool.vdata.view(torch.int32))
+        _partial_kernel_v2[(bh, nsp)](
+            q, kd, vd,
+            pool.ks if pool.ks is not None else dummy, pool.kz if pool.kz is not None else dummy,
+            pool.vs if pool.vs is not None else dummy, pool.vz if pool.vz is not None else dummy,
+            pool.table, pool.counts, om, ol, oo,
+            q.stride(0), q.stride(1), pool.table.shape[1], total, base, pps, sm_scale,
+            KVH=kvh, G=g, GPAD=GP, D=d, P=cache.page, BITS=bits, NG=max(1, d // VALUE_GROUP),
+            PS=d if bits >= 8 else d // kpb, PB=d * min(bits, 8) // 8, MASK=(1 << min(bits, 8)) - 1, KPB=kpb,
+            num_warps=num_warps)
+        base += nsp
     return merge(om, ol, oo, b, kvh, g).to(q.dtype)
 
 

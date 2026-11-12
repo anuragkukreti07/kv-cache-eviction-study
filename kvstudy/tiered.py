@@ -12,7 +12,13 @@ Token layout per layer:   [ sinks (first S tokens, FP16) | pages of P tokens | r
     layer by the mean score over heads, so the count-only attention mask stays valid.
 
 Signals: attn (accumulated attention from the last <=32 queries of every chunk and every decode step, H2O-like),
-         knorm (low key norm = important, Devoto et al.), recency (newer = important), random (control).
+         knorm (low key norm = important, Devoto et al.), recency (newer = important), random (control),
+         snapkv (phase 2b, question-aware): nothing is quantized while the prompt is read; when the prompt ends
+         (cache.compress_now, i.e. after the question), the last `snapkv_window` queries score every token as in
+         SnapKV (softmax, mean over the query heads of a KV head, 1-D average pool), a page scores the MAX of its
+         tokens, and the plan runs once. Pages formed later (decode) stay FP16. With `cap`, pages are deleted PER
+         KV HEAD (each head keeps its own best pages, as SnapKV keeps its own tokens). For perplexity (no question)
+         the plan runs after every chunk with that chunk's last queries, like snapkv_style.
 Uniform = every page at `bits` (sinks and the residual stay FP16, as KIVI keeps a full-precision recent window).
 """
 from contextlib import contextmanager
@@ -27,7 +33,7 @@ from kvstudy.quant import fake_quant_keys, fake_quant_values, token_cost
 
 BACKEND = "kvstudy_tiered"
 _ACTIVE = ContextVar("kvstudy_tiered_cache", default=None)
-SIGNALS = {"attn", "knorm", "recency", "random"}
+SIGNALS = {"attn", "knorm", "recency", "random", "snapkv"}
 
 
 def tier_plan(spec):
@@ -55,13 +61,19 @@ class TieredLayer(DynamicLayer):
         self.n_pages = 0
         self.page_bits = None      # [B, H, pages] int16
         self.page_static = None    # [B, H, pages] float32 (knorm / recency / random)
-        self.tok_score = None      # [B, H, N] float32 (attn signal)
+        self.tok_score = None      # [B, H, N] float32 (attn / snapkv signal)
+        self.hpos = None           # [B, H, N] absolute positions per head (heads differ after per-head deletion)
         self.deleted_pages = 0
         self.requantized_pages = 0
 
     @property
     def wants_scores(self):
-        return self.spec.signal == "attn" and (self.spec.policy == "tiered" or self.spec.cap is not None)
+        return self.spec.signal in ("attn", "snapkv") and (self.spec.policy == "tiered" or self.spec.cap is not None)
+
+    @property
+    def deferred(self):
+        """snapkv signal: plan only when the prompt (question included) has been read."""
+        return self.spec.signal == "snapkv" and (self.spec.policy == "tiered" or self.spec.cap is not None)
 
     def stored_count(self):
         return 0 if self.keys is None else self.keys.shape[-2]
@@ -76,14 +88,16 @@ class TieredLayer(DynamicLayer):
             self.dtype, self.device = key_states.dtype, key_states.device
             self.is_initialized = True
         new_pos = torch.arange(self.seen_tokens, self.seen_tokens + count, device=key_states.device)
+        new_hpos = new_pos.view(1, 1, count).expand(b, h, count)
         if self.keys is None:
-            self.keys, self.values, self.positions = key_states, value_states, new_pos
+            self.keys, self.values, self.positions, self.hpos = key_states, value_states, new_pos, new_hpos.contiguous()
             if self.wants_scores:
                 self.tok_score = torch.zeros(b, h, count, device=key_states.device, dtype=torch.float32)
         else:
             self.keys = torch.cat((self.keys, key_states), dim=-2)
             self.values = torch.cat((self.values, value_states), dim=-2)
             self.positions = torch.cat((self.positions, new_pos))
+            self.hpos = torch.cat((self.hpos, new_hpos), dim=-1)
             if self.wants_scores:
                 zeros = torch.zeros(b, h, count, device=key_states.device, dtype=torch.float32)
                 self.tok_score = torch.cat((self.tok_score, zeros), dim=-1)
@@ -91,9 +105,12 @@ class TieredLayer(DynamicLayer):
         return self.keys, self.values
 
     # ---- called by the attention backend after this layer's attention -----------------------------------
-    def after_attention(self, scores=None):
+    def after_attention(self, scores=None, compress=True):
         if scores is not None and self.tok_score is not None:
-            self.tok_score += scores
+            if self.deferred:
+                self.tok_score = scores            # snapkv: fresh scores from the observation window
+            else:
+                self.tok_score += scores
         if self.n_sink is None:
             self.n_sink = min(self.spec.sink_tokens, self.stored_count())
         p, r = self.spec.page, self.spec.residual
@@ -101,7 +118,10 @@ class TieredLayer(DynamicLayer):
         while self.stored_count() - self.n_sink - self.n_pages * p >= r + p:
             self._form_page()
             formed = True
-        if formed:
+        if self.deferred:
+            if compress and scores is not None:
+                self._plan()
+        elif formed:
             self._plan()
 
     def _region(self, tensor):
@@ -134,7 +154,8 @@ class TieredLayer(DynamicLayer):
 
     def _page_scores(self):
         if self.tok_score is not None:
-            return self._region(self.tok_score.unsqueeze(-1)).squeeze(-1).mean(-1)
+            region = self._region(self.tok_score.unsqueeze(-1)).squeeze(-1)
+            return region.amax(-1) if self.spec.signal == "snapkv" else region.mean(-1)
         return self.page_static
 
     def _plan(self):
@@ -145,7 +166,10 @@ class TieredLayer(DynamicLayer):
             budget = spec.cap * self.seen_tokens - fixed
             keep = int(max(0, min(self.n_pages, budget // (p * mix_cost(spec)))))
             if keep < self.n_pages:
-                self._delete_pages(scores, keep)
+                if self.spec.signal == "snapkv":
+                    self._delete_pages_per_head(scores, keep)
+                else:
+                    self._delete_pages(scores, keep)
                 scores = self._page_scores()
         if self.n_pages == 0:
             return
@@ -187,10 +211,37 @@ class TieredLayer(DynamicLayer):
         self.keys = self.keys.index_select(-2, idx)
         self.values = self.values.index_select(-2, idx)
         self.positions = self.positions.index_select(0, idx)
+        self.hpos = self.hpos.index_select(-1, idx)
         if self.tok_score is not None:
             self.tok_score = self.tok_score.index_select(-1, idx)
         self.page_bits = self.page_bits.index_select(-1, kept)
         self.page_static = self.page_static.index_select(-1, kept)
+        self.deleted_pages += self.n_pages - keep
+        self.n_pages = keep
+
+    def _delete_pages_per_head(self, scores, keep):
+        """Each (batch, KV head) keeps its own `keep` best pages; every head keeps the same count, so the
+        count-only attention mask stays valid."""
+        p = self.spec.page
+        b, h = self.keys.shape[:2]
+        dev = self.keys.device
+        if keep > 0:
+            kept = torch.topk(scores.float(), keep, dim=-1).indices.sort(dim=-1).values          # [B, H, keep]
+        else:
+            kept = torch.zeros(b, h, 0, dtype=torch.long, device=dev)
+        tokens = (self.n_sink + kept[..., None] * p + torch.arange(p, device=dev)).reshape(b, h, -1)
+        sink = torch.arange(self.n_sink, device=dev).expand(b, h, -1)
+        tail = torch.arange(self.n_sink + self.n_pages * p, self.stored_count(), device=dev).expand(b, h, -1)
+        idx = torch.cat((sink, tokens, tail), dim=-1)                                              # [B, H, M]
+        d = self.keys.shape[-1]
+        self.keys = torch.gather(self.keys, 2, idx[..., None].expand(-1, -1, -1, d)).contiguous()
+        self.values = torch.gather(self.values, 2, idx[..., None].expand(-1, -1, -1, d)).contiguous()
+        self.hpos = torch.gather(self.hpos, 2, idx).contiguous()
+        self.positions = torch.unique(self.hpos[0].reshape(-1), sorted=True)   # union over heads (diagnostics)
+        if self.tok_score is not None:
+            self.tok_score = torch.gather(self.tok_score, 2, idx).contiguous()
+        self.page_bits = torch.gather(self.page_bits, 2, kept).contiguous()
+        self.page_static = torch.gather(self.page_static, 2, kept).contiguous()
         self.deleted_pages += self.n_pages - keep
         self.n_pages = keep
 
@@ -213,25 +264,44 @@ class TieredLayer(DynamicLayer):
         if self.keys is None:
             return out
         h = self.keys.shape[1]
-        where = {int(pos): i for i, pos in enumerate(self.positions.tolist())}
-        for pos in positions:
-            i = where.get(int(pos))
-            if i is None:
-                out[-1] = out.get(-1, 0) + h
-                continue
-            page = (i - self.n_sink) // self.spec.page
-            if i < self.n_sink or page >= self.n_pages:
-                out[16] = out.get(16, 0) + h
-                continue
-            for bits in self.page_bits[0, :, page].tolist():
-                out[int(bits)] = out.get(int(bits), 0) + 1
+        rows = self.hpos[0].tolist()
+        for head in range(h):
+            where = {int(pos): i for i, pos in enumerate(rows[head])}
+            for pos in positions:
+                i = where.get(int(pos))
+                if i is None:
+                    bits = -1
+                else:
+                    page = (i - self.n_sink) // self.spec.page
+                    bits = 16 if i < self.n_sink or page >= self.n_pages else int(self.page_bits[0, head, page])
+                out[bits] = out.get(bits, 0) + 1
         return out
 
     def reset(self):
         self.keys = self.values = self.positions = self.page_bits = self.page_static = self.tok_score = None
+        self.hpos = None
         self.seen_tokens = self.n_pages = self.deleted_pages = self.requantized_pages = 0
         self.n_sink = None
         self.is_initialized = False
+
+
+def snapkv_scores(query, key, window, kernel, scale):
+    """SnapKV observation-window scores [B, KVH, N]: the last `window` queries of this chunk (the question, at the
+    end of a prompt), softmax over all keys, summed over the window, averaged over the query heads of each KV head,
+    smoothed by a 1-D average pool (kvstudy.perhead.snapkv_select uses the same recipe)."""
+    b, heads, q, _ = query.shape
+    kvh, n = key.shape[1], key.shape[-2]
+    group = heads // kvh
+    w = max(1, min(window, q))
+    logits = torch.matmul(query[:, :, -w:].float(), key.float().repeat_interleave(group, dim=1).transpose(-1, -2))
+    logits = logits * scale
+    qpos = torch.arange(n - w, n, device=key.device)
+    logits.masked_fill_(~(torch.arange(n, device=key.device)[None, :] <= qpos[:, None])[None, None], float("-inf"))
+    probs = torch.softmax(logits, dim=-1).sum(dim=2).view(b, kvh, group, n).mean(dim=2)
+    if kernel > 1:
+        probs = F.avg_pool1d(probs.reshape(b * kvh, 1, n), kernel_size=kernel, stride=1, padding=kernel // 2,
+                             count_include_pad=False).reshape(b, kvh, n)
+    return probs
 
 
 def tiered_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
@@ -248,7 +318,10 @@ def tiered_attention(module, query, key, value, attention_mask, scaling=None, dr
     out = F.scaled_dot_product_attention(query, key, value, attn_mask=allowed[None, None], scale=scale,
                                          enable_gqa=True)
     scores = None
-    if layer.wants_scores:
+    if layer.deferred:
+        if cache.compress_now:
+            scores = snapkv_scores(query, key, cache.spec.snapkv_window, cache.spec.snapkv_kernel, scale)
+    elif layer.wants_scores:
         b, heads, _, _ = query.shape
         kvh = key.shape[1]
         w = min(32, q)
@@ -256,7 +329,7 @@ def tiered_attention(module, query, key, value, attention_mask, scaling=None, dr
         logits = logits * scale
         logits.masked_fill_(~allowed[-w:][None, None], float("-inf"))
         scores = torch.softmax(logits, dim=-1).sum(dim=2).view(b, kvh, heads // kvh, n).mean(dim=2)
-    layer.after_attention(scores)
+    layer.after_attention(scores, compress=cache.compress_now)
     return out.transpose(1, 2).contiguous(), None
 
 

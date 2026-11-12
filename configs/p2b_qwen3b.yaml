@@ -1,0 +1,258 @@
+# Phase 2b grid (Qwen/Qwen2.5-3B-Instruct): question-aware tiers and select-then-quantize hybrids vs the phase-2 anchors.
+# Same seed, RULER rows and needle/follow-up builders as phase 2, so prompts are identical (paired comparisons).
+# Families (scripts/phase2_report.py): eviction | uniform | tiered (past-attention ranking) | tiered_qa (SnapKV-scored at
+# prompt end) | hybrid (SnapKV selection, then low-bit storage). Bytes are measured (bytes_ratio), not nominal.
+# Name key: q4_50_i2 = top 50% of pages per KV head (by SnapKV score) at INT4, rest INT2;  sq50_i3 = SnapKV keeps 50%
+# of tokens per KV head, stored at INT3 (observation window FP16);  *_cap125 = pages deleted per KV head to 12.5% bytes.
+run_name: p2b_qwen3b
+model: Qwen/Qwen2.5-3B-Instruct
+revision: aa8e72537993ba99e69dfaafa59ed015b17504d1
+model_family: qwen2
+fallback_models: []
+dtype: float16
+attn: sdpa
+attn_patch: true
+vram_fraction: 0.9
+device: cuda
+seed: 0
+model_check: false
+context_priority:
+- 4096
+- 16384
+- 30720
+- 32768
+sweep:
+  contexts:
+  - 4096
+  batches:
+  - 1
+  decode_tokens: 8
+  trials: 1
+needle:
+  contexts:
+  - 4096
+  - 16384
+  depths:
+  - 0.0
+  - 0.25
+  - 0.5
+  - 0.75
+  - 1.0
+  samples: 2
+  max_new_tokens: 20
+  methods:
+  - full_fp16
+  - u3
+  - u2
+  - snapkv_style_r0.125
+  - t16_5_4_20_i2
+  - q16_5_4_20_i2
+  - q4_50_i2
+  - q16_5_i2_cap125
+  - u2_cap125_qa
+  - sq50_i3
+  - sq66_i2
+  - sq25_i3
+ppl:
+  lengths:
+  - 4096
+  - 16384
+  segments: 1
+  chunk: 256
+  bos: true
+followup:
+  contexts:
+  - 4096
+  - 16384
+  pairs:
+  - - 0.2
+    - 0.6
+  - - 0.6
+    - 0.2
+  - - 0.3
+    - 0.8
+  - - 0.8
+    - 0.3
+  samples: 4
+  max_new_tokens: 20
+  methods:
+  - full_fp16
+  - u3
+  - u2
+  - snapkv_style_r0.25
+  - snapkv_style_r0.125
+  - q4_50_i2
+  - q16_5_i2_cap125
+  - u2_cap125_qa
+  - sq50_i3
+  - sq66_i2
+  - sq25_i3
+ruler:
+  lengths:
+  - 4096
+  - 16384
+  per_task: 10
+  methods:
+  - full_fp16
+  - u4
+  - u3
+  - u2
+  - snapkv_style_r0.25
+  - snapkv_style_r0.125
+  - snapkv_style_r0.0625
+  - t16_5_4_20_i2
+  - q16_5_4_20_i2
+  - q4_50_i2
+  - q4_30_3_40_i2
+  - q3_50_i2
+  - q4_20_i2
+  - q16_5_i2_cap125
+  - q4_25_i2_cap125
+  - u2_cap125_qa
+  - sq75_i3
+  - sq50_i3
+  - sq40_i4
+  - sq66_i2
+  - sq25_i3
+  - sq20_i4
+  - sq33_i2
+eviction:
+  policies:
+  - snapkv
+  ratios:
+  - 0.25
+  - 0.125
+  - 0.0625
+  sink_tokens: 4
+  prefill_chunk: 256
+  snapkv_window: 32
+  snapkv_kernel: 5
+phase2:
+  page: 32
+  residual: 32
+  methods:
+  - name: u4
+    policy: uniform
+    bits: 4
+    nominal_bytes: 0.3125
+  - name: u3
+    policy: uniform
+    bits: 3
+    nominal_bytes: 0.25
+  - name: u2
+    policy: uniform
+    bits: 2
+    nominal_bytes: 0.1875
+  - name: t16_5_4_20_i2
+    policy: tiered
+    tiers:
+    - - 16
+      - 0.05
+    - - 4
+      - 0.2
+    low_bits: 2
+    signal: attn
+    nominal_bytes: 0.253
+  - name: q16_5_4_20_i2
+    policy: tiered
+    tiers:
+    - - 16
+      - 0.05
+    - - 4
+      - 0.2
+    low_bits: 2
+    signal: snapkv
+    nominal_bytes: 0.253
+  - name: q4_50_i2
+    policy: tiered
+    tiers:
+    - - 4
+      - 0.5
+    low_bits: 2
+    signal: snapkv
+    nominal_bytes: 0.25
+  - name: q4_30_3_40_i2
+    policy: tiered
+    tiers:
+    - - 4
+      - 0.3
+    - - 3
+      - 0.4
+    low_bits: 2
+    signal: snapkv
+    nominal_bytes: 0.25
+  - name: q3_50_i2
+    policy: tiered
+    tiers:
+    - - 3
+      - 0.5
+    low_bits: 2
+    signal: snapkv
+    nominal_bytes: 0.219
+  - name: q4_20_i2
+    policy: tiered
+    tiers:
+    - - 4
+      - 0.2
+    low_bits: 2
+    signal: snapkv
+    nominal_bytes: 0.2125
+  - name: q16_5_i2_cap125
+    policy: tiered
+    tiers:
+    - - 16
+      - 0.05
+    low_bits: 2
+    cap: 0.125
+    signal: snapkv
+    nominal_bytes: 0.125
+  - name: q4_25_i2_cap125
+    policy: tiered
+    tiers:
+    - - 4
+      - 0.25
+    low_bits: 2
+    cap: 0.125
+    signal: snapkv
+    nominal_bytes: 0.125
+  - name: u2_cap125_qa
+    policy: uniform
+    bits: 2
+    cap: 0.125
+    signal: snapkv
+    nominal_bytes: 0.125
+  - name: sq75_i3
+    policy: snapkv
+    keep: 0.75
+    bits: 3
+    nominal_bytes: 0.1875
+  - name: sq50_i3
+    policy: snapkv
+    keep: 0.5
+    bits: 3
+    nominal_bytes: 0.125
+  - name: sq40_i4
+    policy: snapkv
+    keep: 0.4
+    bits: 4
+    nominal_bytes: 0.125
+  - name: sq66_i2
+    policy: snapkv
+    keep: 0.66
+    bits: 2
+    nominal_bytes: 0.124
+  - name: sq25_i3
+    policy: snapkv
+    keep: 0.25
+    bits: 3
+    nominal_bytes: 0.0625
+  - name: sq20_i4
+    policy: snapkv
+    keep: 0.2
+    bits: 4
+    nominal_bytes: 0.0625
+  - name: sq33_i2
+    policy: snapkv
+    keep: 0.33
+    bits: 2
+    nominal_bytes: 0.0619

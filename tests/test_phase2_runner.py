@@ -66,3 +66,56 @@ def test_phase2_stages(tmp_path, monkeypatch, cpu_cuda):  # noqa: F811
     import phase2_report
     phase2_report.main([str(out), "--out", str(tmp_path / "rep")])
     assert (tmp_path / "rep" / "phase2_overview.md").exists()
+
+
+@pytest.mark.skipif(not TINY.exists(), reason="run tests/make_tiny_model.py first")
+def test_phase2b_methods_end_to_end(tmp_path, monkeypatch, cpu_cuda):  # noqa: F811
+    """Question-aware tiers, per-head deletion and select-then-quantize through the real runner and report."""
+    from kvstudy.workloads import ruler
+    filler = " ".join(["The grass is green and the sky is blue."] * 30)
+
+    def fake_rows(length, per_task, seed=0, cache_dir=None):
+        return [dict(task=t, sample=i, context=filler + f" The magic number is {i}7. " + filler,
+                     question=" What is the magic number?", answer_prefix=" Answer:", answer=[f"{i}7"],
+                     max_new_tokens=4) for t in ("niah_single_1", "qa_1") for i in range(per_task)]
+    monkeypatch.setattr(ruler, "load_rows", fake_rows)
+    cfg = yaml.safe_load(config(tmp_path).read_text())
+    new = ["q4_50_i2", "q16_5_i2_cap", "u2_cap_qa", "sq50_i3", "sq66_i2"]
+    cfg["eviction"]["ratios"] = [0.25, 0.125]
+    cfg["phase2"]["methods"] = [
+        dict(name="u3", policy="uniform", bits=3, nominal_bytes=0.25),
+        dict(name="q4_50_i2", policy="tiered", tiers=[[4, 0.5]], low_bits=2, signal="snapkv"),
+        dict(name="q16_5_i2_cap", policy="tiered", tiers=[[16, 0.05]], low_bits=2, cap=0.2, signal="snapkv"),
+        dict(name="u2_cap_qa", policy="uniform", bits=2, cap=0.2, signal="snapkv"),
+        dict(name="sq50_i3", policy="snapkv", keep=0.5, bits=3, nominal_bytes=0.125),
+        dict(name="sq66_i2", policy="snapkv", keep=0.66, bits=2, nominal_bytes=0.124)]
+    cfg["followup"]["methods"] = ["full_fp16", "sq50_i3", "q16_5_i2_cap"]
+    cfg["ruler"]["methods"] = ["full_fp16", "u3", "snapkv_style_r0.125"] + new
+    cfg["needle"]["methods"] = ["full_fp16"] + new
+    path = tmp_path / "cfg2b.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    out = tmp_path / "out2b"
+    run(monkeypatch, ["--config", str(path), "--output", str(out), "--minutes", "30",
+                      "--stages", "needle", "followup", "ruler"])
+    rows = [json.loads(line) for line in (out / "measurements.jsonl").read_text().splitlines()]
+    assert all(r["status"] == "ok" for r in rows), [(r["method"], r.get("error")) for r in rows if r["status"] != "ok"][:3]
+    by = {}
+    for r in rows:
+        by.setdefault(r["method"], []).append(r)
+    for m in ("sq50_i3", "sq66_i2"):
+        for r in by[m]:
+            if r["stage"] in ("needle", "ruler"):
+                assert r["prefill_cache"]["algorithm_label"] == "snapkv_quant"
+                assert 0.05 < r["prefill_cache"]["bytes_ratio"] < 0.3
+    for r in by["q16_5_i2_cap"]:
+        if r["stage"] == "needle":
+            assert r["prefill_cache"]["deleted_pages"] > 0
+            assert abs(sum(r["probe_bits"].values()) - 1) < 1e-9
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import phase2_report
+    rep = tmp_path / "rep"
+    phase2_report.main([str(out), "--out", str(rep)])
+    md = (rep / "phase2_overview.md").read_text()
+    assert "hybrid" in md and "tiered_qa" in md
+    fams = {r["method"]: r["family"] for r in phase2_report.summarize(out)[0]}
+    assert fams["sq50_i3"] == "hybrid" and fams["u2_cap_qa"] == "hybrid" and fams["q4_50_i2"] == "tiered_qa"

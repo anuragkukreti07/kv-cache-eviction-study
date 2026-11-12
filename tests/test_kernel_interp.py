@@ -51,3 +51,16 @@ def test_bytes_shrink_with_bits():
     assert sizes["fp16"] > sizes["u8"] > sizes["u4"] > sizes["u2"]
     assert abs(sizes["u2"] / sizes["fp16"] - 0.1875) < 1e-6
     assert abs(sizes["u4"] / sizes["fp16"] - 0.3125) < 1e-6
+
+
+@pytest.mark.parametrize("mix", list(MIXES))
+@pytest.mark.parametrize("b,kvh,g", [(1, 2, 8), (2, 2, 3)])
+def test_fused_v2_matches_reference_and_v1(mix, b, kvh, g):
+    q, k, v = make(b, kvh, g, 256, seed=3)
+    bits = assign_bits(b, kvh, 256 // 32, MIXES[mix], torch.Generator().manual_seed(2), device=DEV)
+    cache = TieredKV(k, v, bits)
+    ref = reference_decode(q, cache)
+    v2 = fused_decode(q, cache, version=2, target_programs=6)
+    torch.testing.assert_close(v2.float(), ref, atol=2e-2, rtol=2e-2)
+    v1 = fused_decode(q, cache, pages_per_split=3)
+    torch.testing.assert_close(v2.float(), v1.float(), atol=1e-2, rtol=1e-2)

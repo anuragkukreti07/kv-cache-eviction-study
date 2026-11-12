@@ -7,12 +7,12 @@ replication of published numbers. Writes markdown + CSV + PNG into --out.
 import argparse
 import csv
 import json
-import math
 import re
 from collections import defaultdict
 from pathlib import Path
 
-BUCKETS = [0.125, 0.19, 0.25, 0.31, 0.5]
+BUCKETS = [0.0625, 0.125, 0.19, 0.25, 0.31, 0.5]
+FAMILIES = ("eviction", "uniform", "tiered", "tiered_qa", "hybrid")
 PUBLISHED = {   # replication targets (see the plan doc)
     "r1_qwen3_8b": {"source": "Expected Attention (arXiv 2510.00636), Qwen3-8B, RULER 4K, 50% removed",
                     "values": {"expected_attention_cr0.5": 94.7, "snapkv_cr0.5": 55.7}},
@@ -22,10 +22,16 @@ PUBLISHED = {   # replication targets (see the plan doc)
 
 
 def family(m):
+    """full | eviction | uniform | tiered (past-attention ranking) | tiered_qa (question-aware ranking, phase 2b)
+    | hybrid (SnapKV selection, then low-bit storage of the kept tokens, phase 2b)."""
     if m["policy"] == "full":
         return "full"
-    if m["policy"] in ("uniform", "tiered"):
-        return m["policy"]
+    if m["policy"] == "tiered":
+        return "tiered_qa" if m.get("signal") == "snapkv" else "tiered"
+    if m["policy"] == "uniform":
+        return "hybrid" if (m.get("cap") is not None and m.get("signal") == "snapkv") else "uniform"
+    if m["policy"] == "snapkv" and m.get("bits") is not None:
+        return "hybrid"
     return "eviction"
 
 
@@ -78,6 +84,9 @@ def summarize(run):
             b["fu_q2"].append(float(r["correct_2"]))
         elif r["stage"] == "ruler":
             b[f"ruler_{r['context']}"].append(r["score"])
+            cache = r.get("prefill_cache") or {}
+            if cache.get("bytes_ratio") is not None:
+                b["bytes_ruler"].append(cache["bytes_ratio"])
     out = []
     full = next((m for m in meta if meta[m]["family"] == "full"), None)
     for m, info in meta.items():
@@ -88,7 +97,7 @@ def summarize(run):
         elif info["family"] == "eviction":
             row["bytes"] = info["nominal"]
         else:
-            row["bytes"] = mean(b["bytes"]) or mean(b["bytes_ppl"]) or info["nominal"]
+            row["bytes"] = mean(b["bytes"]) or mean(b["bytes_ruler"]) or mean(b["bytes_ppl"]) or info["nominal"]
         n_needle = len(b["needle"])
         row["needle"] = mean(b["needle"])
         row["needle_n"] = n_needle
@@ -124,7 +133,8 @@ def plot(rows, key, title, path):
     except ImportError:
         return False
     fig, ax = plt.subplots(figsize=(7, 4.2))
-    styles = {"eviction": ("o", "#d1495b"), "uniform": ("s", "#2e86ab"), "tiered": ("D", "#3f8f4f"), "full": ("*", "black")}
+    styles = {"eviction": ("o", "#d1495b"), "uniform": ("s", "#2e86ab"), "tiered": ("D", "#3f8f4f"),
+              "tiered_qa": ("^", "#e09f3e"), "hybrid": ("P", "#7b2cbf"), "full": ("*", "black")}
     for fam, (mk, col) in styles.items():
         pts = [(r["bytes"], r[key]) for r in rows if r["family"] == fam and r.get(key) is not None and r["bytes"]]
         if pts:
@@ -165,15 +175,16 @@ def main(argv=None):
             ppl = sorted((k for k in r if k.startswith("ppl_") and k.endswith("_ratio")), key=lambda k: int(k.split("_")[1]))
             ppl_s = " / ".join(fmt(r[k]) for k in (ppl[:1] + ppl[-1:])) if ppl else "—"
             fu = f"{fmt(r['fu_q1'], True)} / {fmt(r['fu_q2'], True)}" if r["fu_q1"] is not None else "—"
-            code = f"{fmt(r.get('code_bits_2'), True)} / {fmt(r.get('code_bits_-1'), True)}" if r["family"] in ("uniform", "tiered") else "—"
+            code = f"{fmt(r.get('code_bits_2'), True)} / {fmt(r.get('code_bits_-1'), True)}" if r["family"] in ("uniform", "tiered", "tiered_qa") else "—"
             md.append(f"| {r['method']} | {r['family']} | {fmt(r['bytes'], digits=3)} | {fmt(r['needle'], True)} | "
                       f"{fmt(r['ruler'], digits=1)} | {ppl_s} | {fu} | {code} |")
         md.append("")
+        fams = [f for f in FAMILIES if any(r["family"] == f for r in rows)]
         md += ["**Matched bytes: best method per family near each budget** (within 15% of the budget)", "",
-               "| budget | eviction (needle / RULER) | uniform (needle / RULER) | tiered (needle / RULER) |", "|---|---|---|---|"]
+               "| budget | " + " | ".join(f"{f} (needle / RULER)" for f in fams) + " |", "|---" * (len(fams) + 1) + "|"]
         for bud in BUCKETS:
             cells = []
-            for fam in ("eviction", "uniform", "tiered"):
+            for fam in fams:
                 cand = [r for r in rows if r["family"] == fam and r["bytes"] and abs(r["bytes"] - bud) / bud <= 0.15]
                 if not cand:
                     cells.append("—")
@@ -201,6 +212,15 @@ def main(argv=None):
             md.append(f"| {mix} | {s['bytes_ratio']:.3f} | {s['geomean_speedup_vs_naive']:.2f}x | "
                       f"{s['geomean_speedup_vs_fp16_sdpa']:.2f}x | {s['mean_pct_bw']:.0f}% |")
         md.append("")
+        if any("geomean_speedup_v2_vs_v1" in s for s in ks.get("by_mix", {}).values()):
+            x = lambda v: f"{v:.2f}x" if isinstance(v, (int, float)) else "—"  # noqa: E731
+            md += ["**Kernel v2** (the table above is v2). Speed-ups are geometric means over shapes; *graphs* = every path "
+                   "replayed from a CUDA graph (no Python/launch overhead); *long* = shapes with >= 131,072 tokens in flight.", "",
+                   "| precision mix | v2 vs v1 | vs FP16, graphs | vs FP16, long | best vs FP16 |", "|---|---|---|---|---|"]
+            for mix, s in ks["by_mix"].items():
+                md.append(f"| {mix} | {x(s.get('geomean_speedup_v2_vs_v1'))} | {x(s.get('geomean_speedup_vs_fp16_sdpa_graph'))} | "
+                          f"{x(s.get('geomean_speedup_vs_fp16_sdpa_long'))} | {x(s.get('best_speedup_vs_fp16_sdpa'))} |")
+            md.append("")
     if args.kvpress and args.kvpress.exists():
         md += ["## kvpress RULER runs (replication and strong eviction baselines)", "",
                "| run | method | kept | KV bits | query-aware | RULER avg | published |", "|---|---|---|---|---|---|---|"]

@@ -43,6 +43,9 @@ class EvictionSpec:
             raise ValueError("sink_tokens must leave at least one recent-token slot")
         if self.policy == "full" and self.budget_tokens is not None:
             raise ValueError("full policy requires budget_tokens=None")
+        if self.policy not in QUANT_POLICIES and self.bits is not None:
+            if self.policy != "snapkv" or self.bits not in (2, 3, 4, 8):
+                raise ValueError("bits apply to uniform/tiered caches, or to snapkv (select then quantize) as 2/3/4/8")
         if self.policy in QUANT_POLICIES:
             from kvstudy.tiered import SIGNALS
             if self.budget_tokens is not None:
@@ -207,6 +210,13 @@ class EvictionDynamicCache(DynamicCache):
                           position_diagnostics="layer_zero_union_over_heads")
             if self.spec.policy == "snapkv":
                 result.update(snapkv_window=self.spec.snapkv_window, snapkv_kernel=self.spec.snapkv_kernel)
+                if self.spec.bits is not None:
+                    units = [layer.token_units() for layer in self.layers]
+                    rounded = [float(layer.qflag.float().mean()) for layer in self.layers if layer.qflag is not None]
+                    result.update(algorithm_label="snapkv_quant", bits=self.spec.bits,
+                                  bytes_ratio=(sum(units) / len(units) / max(1, self.seen_tokens)) if units else None,
+                                  rounded_share=(sum(rounded) / len(rounded)) if rounded else None,
+                                  storage_note="simulated: kept tokens rounded as packed, stored in FP16; bytes_ratio counts bits")
         if self.spec.policy in QUANT_POLICIES:
             units = [layer.token_units() for layer in self.layers]
             seen = max(1, self.seen_tokens)

@@ -83,8 +83,10 @@ def methods(cfg, context, stage=None):
             base.append(dict(method=f"{label}_r{ratio:g}", policy=policy,
                              ratio=ratio, budget_tokens=max(1, int(context * ratio))))
     for extra in cfg.get("phase2", {}).get("methods", []):
+        keep = extra.get("keep")
         base.append(dict(method=extra["name"], policy=extra["policy"], ratio=extra.get("nominal_bytes"),
-                         budget_tokens=None, bits=extra.get("bits"),
+                         budget_tokens=max(1, int(context * keep)) if keep is not None else None, keep=keep,
+                         bits=extra.get("bits"),
                          tiers=[list(t) for t in extra.get("tiers", [])], low_bits=extra.get("low_bits", 2),
                          cap=extra.get("cap"), signal=extra.get("signal", "attn")))
     wanted = cfg.get(stage, {}).get("methods") if stage else None
@@ -288,6 +290,8 @@ def main():
             extra = dict(bits=m.get("bits"), tiers=tuple(tuple(t) for t in m.get("tiers", [])),
                          low_bits=m.get("low_bits", 2), cap=m.get("cap"), signal=m.get("signal", "attn"),
                          page=p2.get("page", 32), residual=p2.get("residual", 32))
+        if m["policy"] == "snapkv" and m.get("bits") is not None:
+            extra = dict(bits=m["bits"])
         return EvictionSpec(policy=m["policy"], budget_tokens=m["budget_tokens"],
                             sink_tokens=ev["sink_tokens"], seed=cfg["seed"],
                             snapkv_window=ev.get("snapkv_window", 32), snapkv_kernel=ev.get("snapkv_kernel", 5),
