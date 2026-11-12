@@ -7,15 +7,24 @@ from transformers import DynamicCache
 from transformers.cache_utils import Cache, DynamicLayer
 
 
+POLICIES = {"full", "recent", "sink_window", "h2o", "random", "knorm", "snapkv"}
+PER_HEAD_POLICIES = {"random", "knorm", "snapkv"}
+
+
 @dataclass(frozen=True)
 class EvictionSpec:
     policy: str = "full"
     budget_tokens: int | None = None
     sink_tokens: int = 4
+    seed: int = 0               # random policy
+    snapkv_window: int = 32     # snapkv: observation window (last prompt tokens)
+    snapkv_kernel: int = 5      # snapkv: 1-D average-pool kernel over token scores
 
     def __post_init__(self):
-        if self.policy not in {"full", "recent", "sink_window", "h2o"}:
-            raise ValueError("policy must be full, recent, sink_window, or h2o")
+        if self.policy not in POLICIES:
+            raise ValueError(f"policy must be one of {sorted(POLICIES)}")
+        if self.snapkv_window < 1 or self.snapkv_kernel < 1 or self.snapkv_kernel % 2 == 0:
+            raise ValueError("snapkv_window must be positive and snapkv_kernel a positive odd number")
         if self.budget_tokens is not None and self.budget_tokens < 1:
             raise ValueError("budget_tokens must be positive or None")
         if self.sink_tokens < 0:
@@ -87,10 +96,14 @@ class EvictionDynamicCache(DynamicCache):
         if spec.policy == "h2o":
             from kvstudy.h2o import H2OLayer
             layer_class = H2OLayer
+        elif spec.policy in PER_HEAD_POLICIES:
+            from kvstudy.perhead import PerHeadLayer
+            layer_class = PerHeadLayer
         else:
             layer_class = EvictionLayer
         Cache.__init__(self, layer_class_to_replicate=partial(layer_class, spec))
         self.spec = spec
+        self.compress_now = True   # snapkv: callers set False while a prompt is still being read
 
     @property
     def retained_positions(self):
@@ -105,6 +118,11 @@ class EvictionDynamicCache(DynamicCache):
         if self.spec.policy == "h2o":
             # The custom backend creates causal masks from each layer's own positions.
             return None
+        if self.spec.policy in PER_HEAD_POLICIES:
+            # Every layer keeps the same number of tokens, all older than this chunk: a count-only mask.
+            from kvstudy.perhead import count_mask
+            n_old = self.layers[0].stored_count() if self.layers else 0
+            return count_mask(n_old, count, device, dtype)
         query = torch.arange(self.seen_tokens, self.seen_tokens + count, device=device)
         old = self.retained_positions
         candidates = query if old is None else torch.cat((old, query))
@@ -126,8 +144,11 @@ class EvictionDynamicCache(DynamicCache):
             for tensor in (layer.keys, layer.values):
                 if tensor is not None:
                     kv_bytes += tensor.untyped_storage().nbytes()
-            if layer.positions is not None:
-                position_bytes += layer.positions.untyped_storage().nbytes()
+            positions = getattr(layer, "head_positions", None)
+            if positions is None:
+                positions = layer.positions
+            if positions is not None:
+                position_bytes += positions.untyped_storage().nbytes()
             scores = getattr(layer, "scores", None)
             if scores is not None:
                 score_bytes += scores.untyped_storage().nbytes()
@@ -144,6 +165,14 @@ class EvictionDynamicCache(DynamicCache):
                           selection_granularity="after_each_prefill_chunk_and_decode_token",
                           aggregation="per_layer_mean_batch_and_query_heads",
                           position_diagnostics="layer_zero_only")
+        if self.spec.policy in PER_HEAD_POLICIES:
+            result.update(algorithm_label={"random": "random", "knorm": "knorm",
+                                           "snapkv": "snapkv_style"}[self.spec.policy],
+                          selection="per_kv_head" if self.spec.policy != "random" else "shared_random_subset",
+                          prunes=sum(getattr(layer, "prunes", 0) for layer in self.layers),
+                          position_diagnostics="layer_zero_union_over_heads")
+            if self.spec.policy == "snapkv":
+                result.update(snapkv_window=self.spec.snapkv_window, snapkv_kernel=self.spec.snapkv_kernel)
         return result
 
 

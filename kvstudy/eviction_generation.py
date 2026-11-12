@@ -22,8 +22,10 @@ def _validate(model, ids, dev, chunk):
         raise ValueError("eviction requires sdpa or eager attention")
 
 
-def _forward(model, ids, cache, **kwargs):
+def _forward(model, ids, cache, compress=True, **kwargs):
+    """One forward through the eviction cache. `compress` only matters for snapkv: prune after this forward."""
     count = ids.shape[1]
+    cache.compress_now = compress
     position_ids = torch.arange(cache.seen_tokens, cache.seen_tokens + count,
                                 device=ids.device)[None, :]
     dtype = next(model.parameters()).dtype
@@ -33,8 +35,18 @@ def _forward(model, ids, cache, **kwargs):
         with scoped_h2o_attention(model, cache):
             return model(input_ids=ids, position_ids=position_ids, attention_mask=mask,
                          past_key_values=cache, use_cache=True, **kwargs)
+    if cache.spec.policy == "snapkv":
+        from kvstudy.perhead import scoped_snapkv_attention
+        with scoped_snapkv_attention(model, cache):
+            return model(input_ids=ids, position_ids=position_ids, attention_mask=None,
+                         past_key_values=cache, use_cache=True, **kwargs)
     return model(input_ids=ids, position_ids=position_ids, attention_mask=mask,
                  past_key_values=cache, use_cache=True, **kwargs)
+
+
+def _nvtx_enabled():
+    import os
+    return os.environ.get("KV_NVTX") == "1" and torch.cuda.is_available()
 
 
 def _positions(cache):
@@ -55,13 +67,21 @@ def evicting_generate(model, input_ids, max_new, dev, spec, prefill_chunk=256, e
     sync(dev)
     base = mem_snapshot(dev)["alloc"]
     torch.cuda.reset_peak_memory_stats(dev)
+    nvtx = _nvtx_enabled()
     start = time.perf_counter()
+    if nvtx:
+        torch.cuda.nvtx.range_push("prefill")
     for offset in range(0, input_ids.shape[1], prefill_chunk):
-        out = _forward(model, input_ids[:, offset:offset + prefill_chunk], cache, **kw)
+        last_chunk = offset + prefill_chunk >= input_ids.shape[1]
+        # snapkv compresses once, when the whole prompt (including the question) has been read
+        out = _forward(model, input_ids[:, offset:offset + prefill_chunk], cache, compress=last_chunk, **kw)
         nxt = out.logits[:, -1, :].argmax(-1, keepdim=True)
         del out
     sync(dev)
     ttft_ms = (time.perf_counter() - start) * 1000
+    if nvtx:
+        torch.cuda.nvtx.range_pop()
+        torch.cuda.nvtx.range_push("decode")
     prefill_mem = mem_snapshot(dev)
     prefill_peak_reserved = torch.cuda.max_memory_reserved(dev)
     prefill_cache = cache.summary()
@@ -73,12 +93,14 @@ def evicting_generate(model, input_ids, max_new, dev, spec, prefill_chunk=256, e
             break
         sync(dev)
         step_start = time.perf_counter()
-        out = _forward(model, nxt, cache, **kw)
+        out = _forward(model, nxt, cache, compress=False, **kw)
         nxt = out.logits[:, -1, :].argmax(-1, keepdim=True)
         del out
         sync(dev)
         steps.append((time.perf_counter() - step_start) * 1000)
         tokens.append(nxt)
+    if nvtx:
+        torch.cuda.nvtx.range_pop()
     # Sample before copying diagnostics or concatenating generated outputs.
     mem = mem_snapshot(dev)
     return dict(tokens=torch.cat(tokens, dim=1), ttft_ms=ttft_ms,

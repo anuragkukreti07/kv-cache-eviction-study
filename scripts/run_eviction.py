@@ -18,6 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
+ALLOWED_POLICIES = {"recent", "sink_window", "h2o", "random", "knorm", "snapkv"}
+METHOD_LABELS = {"h2o": "h2o_style", "snapkv": "snapkv_style"}
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -40,8 +44,8 @@ def load_experiment_config(path, quick=False):
     ratios = cfg["eviction"]["ratios"]
     policies = cfg["eviction"].get("policies", ["recent", "sink_window"])
     if (not policies or len(set(policies)) != len(policies)
-            or any(p not in {"recent", "sink_window", "h2o"} for p in policies)):
-        raise ValueError("eviction.policies must contain unique recent, sink_window, or h2o entries")
+            or any(p not in ALLOWED_POLICIES for p in policies)):
+        raise ValueError(f"eviction.policies must contain unique entries from {sorted(ALLOWED_POLICIES)}")
     if not ratios or any(not 0 < r < 1 for r in ratios) or len(set(ratios)) != len(ratios):
         raise ValueError("eviction.ratios must contain unique fractions strictly between zero and one")
     sink = cfg["eviction"]["sink_tokens"]
@@ -75,7 +79,7 @@ def methods(cfg, context):
     base = [dict(method=label, policy="full", ratio=1.0, budget_tokens=None)]
     for ratio in cfg["eviction"]["ratios"]:
         for policy in cfg["eviction"].get("policies", ["recent", "sink_window"]):
-            label = "h2o_style" if policy == "h2o" else policy
+            label = METHOD_LABELS.get(policy, policy)
             base.append(dict(method=f"{label}_r{ratio:g}", policy=policy,
                              ratio=ratio, budget_tokens=max(1, int(context * ratio))))
     return base
@@ -170,6 +174,9 @@ def main():
     ap.add_argument("--minutes", type=float, default=110, help="Total time budget; checked between cases")
     ap.add_argument("--profile", action="store_true", help="Separate instrumented runs, excluded from timing tables")
     ap.add_argument("--output", type=Path)
+    ap.add_argument("--max-round", type=int, default=10 ** 6,
+                    help="Run only cases whose round (needle sample / ppl segment / sweep trial) is below this. "
+                         "Not part of the experiment identity, so later calls resume the same results.")
     args = ap.parse_args()
     stages = list(dict.fromkeys(s for group in args.stages for s in group.split(",")))
     if not stages or any(s not in {"sweep", "needle", "ppl"} for s in stages):
@@ -249,8 +256,10 @@ def main():
     eos = set(eos if isinstance(eos, list) else [eos]) if eos is not None else None
 
     def spec_for(m):
+        ev = cfg["eviction"]
         return EvictionSpec(policy=m["policy"], budget_tokens=m["budget_tokens"],
-                               sink_tokens=cfg["eviction"]["sink_tokens"])
+                            sink_tokens=ev["sink_tokens"], seed=cfg["seed"],
+                            snapkv_window=ev.get("snapkv_window", 32), snapkv_kernel=ev.get("snapkv_kernel", 5))
 
     def perform(stage, coordinates, method, run):
         nonlocal interrupted
@@ -287,83 +296,124 @@ def main():
                                       prefill_chunk=cfg["eviction"]["prefill_chunk"], eos_ids=stop)
         return result
 
-    if "sweep" in stages:
-        stage_limits["sweep"] = min(deadline, time.monotonic() + allotments["sweep"])
-        sw = cfg["sweep"]
-        # Trial is outermost: partial runs cover the grid before repeating points.
-        for trial in range(sw["trials"]):
-            for context in sw["contexts"]:
-                for batch in sw["batches"]:
-                    for method in methods(cfg, context):
-                        def sweep(spec, context=context, batch=batch, method=method):
-                            ids = timing_ids(cfg, model.config.vocab_size, batch, context).to(dev)
-                            warm_key = method["method"]
-                            if warm_key not in warm:
-                                warm_spec = spec if method["policy"] == "full" else EvictionSpec(
-                                    policy=method["policy"], budget_tokens=min(method["budget_tokens"], max(128, cfg["eviction"]["sink_tokens"] + 1)),
-                                    sink_tokens=cfg["eviction"]["sink_tokens"])
-                                generation(ids[:1, :min(context, 256)], warm_spec, 2)
-                                warm.add(warm_key)
-                                clean(dev)
-                            result = generation(ids, spec, sw["decode_tokens"])
-                            result.pop("tokens", None)
-                            result.pop("retained_positions", None)
-                            result.pop("prefill_retained_positions", None)
-                            return result
-                        perform("sweep", dict(context=context, batch=batch, trial=trial), method, sweep)
+    # ---- priority-ordered schedule -------------------------------------------------------------------
+    # Every case gets a round (needle sample / ppl segment / sweep trial). Cases run round by round, and inside a
+    # round by the context priority list, so a run cut short by a job limit leaves even, usable coverage and the
+    # most important contexts first. Each case is saved as soon as it finishes; reruns skip saved cases.
+    order = cfg.get("context_priority") or []
+    def ctx_rank(context):
+        return order.index(context) if context in order else len(order) + context / 1e6
+    stage_rank = {"needle": 0, "ppl": 1, "sweep": 2}
+    plan = []
     if "needle" in stages:
-        stage_limits["needle"] = min(deadline, time.monotonic() + allotments["needle"])
         ne = cfg["needle"]
         for sample in range(ne["samples"]):
             for context in ne["contexts"]:
                 for depth in ne["depths"]:
-                    # Build once outside method loop, guaranteeing the exact same prompt.
-                    case = bounded_needle(builder, context, depth, sample)
-                    prompt_hash = digest(case["ids"])
-                    for method in methods(cfg, context):
-                        def needle(spec, case=case):
-                            ids = torch.tensor([case["ids"]], device=dev)
-                            result = generation(ids, spec, ne["max_new_tokens"], eos)
-                            answer = tok.decode(result.pop("tokens")[0], skip_special_tokens=True)
-                            retained = result.pop("prefill_retained_positions", None)
-                            phase = "prefill" if retained is not None else "end_of_generation"
-                            if retained is None:
-                                retained = result.get("retained_positions", [])
-                            result.pop("retained_positions", None)
-                            retained = set(retained)
-                            result.update(answer=answer, expected=case["code"],
-                                          correct=normalize_answer(answer) == case["code"],
-                                          contains_code=case["code"] in answer,
-                                          answer_positions=case["answer_positions"],
-                                          answer_retained_fraction=sum(p in retained for p in case["answer_positions"]) / len(case["answer_positions"]),
-                                          retention_phase=phase, retention_layer=0,
-                                          prompt_sha=prompt_hash)
-                            return result
-                        perform("needle", dict(context=context, batch=1, depth=depth, sample=sample), method, needle)
+                    plan.append(((sample, ctx_rank(context), stage_rank["needle"], depth),
+                                 "needle", dict(context=context, depth=depth, sample=sample)))
     if "ppl" in stages:
-        stage_limits["ppl"] = min(deadline, time.monotonic() + allotments["ppl"])
         pp = cfg["ppl"]
         for context in pp["lengths"]:
             body = context - int(prefix is not None)
-            segments = min(pp["segments"], len(all_ids) // body)
-            for segment in range(segments):
-                window = all_ids[segment * body:(segment + 1) * body]
-                if prefix is not None:
-                    window = torch.cat([torch.tensor([prefix]), window])
-                window_sha = digest(window.tolist())
-                for method in methods(cfg, context):
-                    def ppl(spec, window=window):
-                        result = eviction_nll(model, window.unsqueeze(0).to(dev), pp["chunk"], spec)
-                        result.pop("retained_positions", None)
-                        if result["n"] != context - 1 or not math.isfinite(result["nll"]):
-                            raise ValueError("Invalid loss or unexpected evaluated-token count")
-                        ratio = result["nll"] / result["n"]
-                        result.update(ppl=math.exp(ratio) if ratio < 709 else None, bos=prefix is not None, prefix_source=prefix_source, prefix_token_id=prefix,
-                                      chunk=pp["chunk"], window_sha=window_sha)
-                        if result["ppl"] is None:
-                            raise ValueError("Perplexity overflow")
-                        return result
-                    perform("ppl", dict(context=context, batch=1, segment=segment), method, ppl)
+            for segment in range(min(pp["segments"], len(all_ids) // body)):
+                plan.append(((segment, ctx_rank(context), stage_rank["ppl"], 0), "ppl",
+                             dict(context=context, segment=segment)))
+    if "sweep" in stages:
+        sw = cfg["sweep"]
+        for trial in range(sw["trials"]):
+            for context in sw["contexts"]:
+                for batch in sw["batches"]:
+                    plan.append(((trial, ctx_rank(context), stage_rank["sweep"], batch), "sweep",
+                                 dict(context=context, batch=batch, trial=trial)))
+    plan.sort(key=lambda item: item[0])
+    skipped_by_round = 0
+    needle_cache = {}
+
+    def needle_case(context, depth, sample):
+        key = (context, depth, sample)
+        if key not in needle_cache:
+            needle_cache.clear()      # keep at most one prompt in memory
+            case = bounded_needle(builder, context, depth, sample)
+            needle_cache[key] = (case, digest(case["ids"]))
+        return needle_cache[key]
+
+    for sort_key, stage, info in plan:
+        if sort_key[0] >= args.max_round:
+            skipped_by_round += 1
+            expected[stage] += len(methods(cfg, info["context"]))
+            continue
+        context = info["context"]
+        if stage == "needle":
+            ne = cfg["needle"]
+            depth, sample = info["depth"], info["sample"]
+            for method in methods(cfg, context):
+                def needle(spec, context=context, depth=depth, sample=sample):
+                    case, prompt_hash = needle_case(context, depth, sample)
+                    ids = torch.tensor([case["ids"]], device=dev)
+                    result = generation(ids, spec, ne["max_new_tokens"], eos)
+                    answer = tok.decode(result.pop("tokens")[0], skip_special_tokens=True)
+                    retained = result.pop("prefill_retained_positions", None)
+                    phase = "prefill" if retained is not None else "end_of_generation"
+                    if retained is None:
+                        retained = result.get("retained_positions", [])
+                    result.pop("retained_positions", None)
+                    retained = set(retained)
+                    result.update(answer=answer, expected=case["code"],
+                                  correct=normalize_answer(answer) == case["code"],
+                                  contains_code=case["code"] in answer,
+                                  answer_positions=case["answer_positions"],
+                                  answer_retained_fraction=sum(p in retained for p in case["answer_positions"]) / len(case["answer_positions"]),
+                                  retention_phase=phase, retention_layer=0,
+                                  prompt_sha=prompt_hash)
+                    return result
+                perform("needle", dict(context=context, batch=1, depth=depth, sample=sample), method, needle)
+        elif stage == "ppl":
+            pp = cfg["ppl"]
+            segment = info["segment"]
+            body = context - int(prefix is not None)
+            window = all_ids[segment * body:(segment + 1) * body]
+            if prefix is not None:
+                window = torch.cat([torch.tensor([prefix]), window])
+            window_sha = digest(window.tolist())
+            for method in methods(cfg, context):
+                def ppl(spec, window=window, context=context, window_sha=window_sha):
+                    result = eviction_nll(model, window.unsqueeze(0).to(dev), pp["chunk"], spec)
+                    result.pop("retained_positions", None)
+                    if result["n"] != context - 1 or not math.isfinite(result["nll"]):
+                        raise ValueError("Invalid loss or unexpected evaluated-token count")
+                    ratio = result["nll"] / result["n"]
+                    result.update(ppl=math.exp(ratio) if ratio < 709 else None, bos=prefix is not None, prefix_source=prefix_source, prefix_token_id=prefix,
+                                  chunk=pp["chunk"], window_sha=window_sha)
+                    if result["ppl"] is None:
+                        raise ValueError("Perplexity overflow")
+                    return result
+                perform("ppl", dict(context=context, batch=1, segment=segment), method, ppl)
+        else:
+            sw = cfg["sweep"]
+            batch, trial = info["batch"], info["trial"]
+            for method in methods(cfg, context):
+                def sweep(spec, context=context, batch=batch, method=method):
+                    ids = timing_ids(cfg, model.config.vocab_size, batch, context).to(dev)
+                    warm_key = method["method"]
+                    if warm_key not in warm:
+                        warm_spec = spec if method["policy"] == "full" else EvictionSpec(
+                            policy=method["policy"], budget_tokens=min(method["budget_tokens"], max(128, cfg["eviction"]["sink_tokens"] + 1)),
+                            sink_tokens=cfg["eviction"]["sink_tokens"], seed=cfg["seed"],
+                            snapkv_window=cfg["eviction"].get("snapkv_window", 32),
+                            snapkv_kernel=cfg["eviction"].get("snapkv_kernel", 5))
+                        generation(ids[:1, :min(context, 256)], warm_spec, 2)
+                        warm.add(warm_key)
+                        clean(dev)
+                    result = generation(ids, spec, sw["decode_tokens"])
+                    result.pop("tokens", None)
+                    result.pop("retained_positions", None)
+                    result.pop("prefill_retained_positions", None)
+                    return result
+                perform("sweep", dict(context=context, batch=batch, trial=trial), method, sweep)
+    if skipped_by_round:
+        interrupted = True   # not finished: later rounds were deferred by --max-round
+        print(f"[schedule] {skipped_by_round} case groups deferred to a later call (--max-round {args.max_round})", flush=True)
     if args.profile:
         trace_dir = out / "traces"
         trace_dir.mkdir(exist_ok=True)

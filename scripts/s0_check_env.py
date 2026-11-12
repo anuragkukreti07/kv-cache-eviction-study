@@ -74,7 +74,14 @@ def main():
     arch = torch.cuda.get_arch_list()
     cap = f"sm_{info['gpu_capability'].replace('.', '')}"
     print(f"  compiled archs   {arch}")
-    if cap not in arch and not any(a.startswith("compute_") for a in arch):
+    # CUDA binaries run on any GPU of the same major architecture with an equal or higher minor version
+    # (e.g. sm_86 kernels run on an L40S, sm_89), so only fail when no compatible build exists.
+    major, minor = (int(x) for x in info["gpu_capability"].split("."))
+    compatible = [x for x in arch if x.startswith("sm_") and x[3:].isdigit()
+                  and int(x[3:]) // 10 == major and int(x[3:]) % 10 <= minor]
+    if cap not in arch and compatible:
+        print(f"[ok] no {cap} kernels in this build, but {compatible[-1]} kernels run on this GPU (same architecture)")
+    if cap not in arch and not compatible and not any(a.startswith("compute_") for a in arch):
         print(f"[FAIL] This PyTorch build has no kernels for {cap}. Install a CUDA 12.8+ build.")
         ok = False
     free, total = torch.cuda.mem_get_info()

@@ -164,12 +164,18 @@ def greedy_generate(model, input_ids, max_new, dev, eos_ids=None):
         torch.cuda.reset_peak_memory_stats()
     base = mem_snapshot(dev)["alloc"]
 
+    nvtx = os.environ.get("KV_NVTX") == "1" and dev.type == "cuda"
     sync(dev)
     t0 = time.perf_counter()
+    if nvtx:
+        torch.cuda.nvtx.range_push("prefill")
     o = model(input_ids=input_ids, past_key_values=cache, use_cache=True, **kw)
     nxt = o.logits[:, -1, :].argmax(-1, keepdim=True)
     sync(dev)
     res = {"ttft_ms": (time.perf_counter() - t0) * 1000}
+    if nvtx:
+        torch.cuda.nvtx.range_pop()
+        torch.cuda.nvtx.range_push("decode")
     del o
     m = mem_snapshot(dev)
     res["peak_prefill_bytes"] = m["peak"] - base
@@ -191,6 +197,8 @@ def greedy_generate(model, input_ids, max_new, dev, eos_ids=None):
         steps.append((time.perf_counter() - t) * 1000)
         toks.append(nxt)
         del o
+    if nvtx:
+        torch.cuda.nvtx.range_pop()
     m = mem_snapshot(dev)
     res["peak_decode_bytes"] = m["peak"] - base
     res["reserved_bytes"] = m["reserved"]

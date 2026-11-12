@@ -1,0 +1,74 @@
+# L40S eviction grid (Qwen2.5-3B). Every method uses the same chunked prefill (256 tokens) as its full-cache reference.
+# 30720 (30K) is the top needle/sweep context so that prompt + generated tokens stay inside Qwen2.5's 32K limit;
+# Llama uses the same grid so the two models are directly comparable.
+# context_priority: inside each round, these contexts run first. Rounds = needle sample / ppl segment / sweep trial.
+run_name: eviction_qwen_l40s
+model: Qwen/Qwen2.5-3B-Instruct
+revision: aa8e72537993ba99e69dfaafa59ed015b17504d1
+model_family: qwen2
+fallback_models: []
+dtype: float16
+attn: sdpa
+attn_patch: true
+vram_fraction: 0.9
+device: cuda
+seed: 0
+model_check: true
+context_priority:
+- 16384
+- 30720
+- 4096
+- 8192
+- 1024
+- 2048
+sweep:
+  contexts:
+  - 4096
+  - 16384
+  - 30720
+  batches:
+  - 1
+  - 8
+  decode_tokens: 32
+  trials: 3
+needle:
+  contexts:
+  - 1024
+  - 2048
+  - 4096
+  - 8192
+  - 16384
+  - 30720
+  depths:
+  - 0.0
+  - 0.25
+  - 0.5
+  - 0.75
+  - 1.0
+  samples: 10
+  max_new_tokens: 20
+ppl:
+  lengths:
+  - 4096
+  - 16384
+  - 32768
+  segments: 4
+  chunk: 256
+  bos: true
+eviction:
+  policies:
+  - recent
+  - sink_window
+  - h2o
+  - random
+  - knorm
+  - snapkv
+  ratios:
+  - 0.5
+  - 0.25
+  - 0.1
+  - 0.05
+  sink_tokens: 4
+  prefill_chunk: 256
+  snapkv_window: 32
+  snapkv_kernel: 5
