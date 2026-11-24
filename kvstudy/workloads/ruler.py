@@ -120,7 +120,45 @@ def load_rows(length, per_task, seed=0, cache_dir=None):
 # pseudo-query idea of Lookahead Q-Cache), not the real question. Every method in a probe-mode run sees it.
 PROBE = ("\n\nBefore any question is asked, keep in mind every specific name, number, code, word list and "
          "key-value fact stated in the text above.")
-MODES = ("aware", "agnostic", "probe")
+MODES = ("aware", "agnostic", "probe", "recall")
+
+# Phase 3, "recall" mode: a self-generated stand-in question. Before the real question exists, the model is asked to
+# list the key facts of the context and writes a short answer (greedy, FP16 cache). That answer's queries look at the
+# facts the model itself considers salient (the pseudo-query idea of Lookahead Q-Cache and LORE-KV, used here with a
+# fact-recall instruction). The cache is compressed at the end of that answer; the real question then arrives as a
+# second user turn. Every method in a recall run sees the same conversation.
+RECALL = ("\n\nBefore I ask my question, list the specific names, numbers, codes, word lists and key-value facts "
+          "stated in the text above.")
+
+
+def recall_prompt_ids(tok, row, date_string=None):
+    """First turn only (context + RECALL), ready for the assistant to write its recall."""
+    kw = {"date_string": date_string} if date_string else {}
+    text = tok.apply_chat_template([{"role": "user", "content": row["context"] + RECALL}],
+                                   add_generation_prompt=True, tokenize=False, **kw)
+    return tok(text, add_special_tokens=False).input_ids
+
+
+def prompt_recall(tok, row, recall, date_string=None):
+    """(ids, split): [user: context + RECALL] [assistant: recall] [user: question] + answer prefix; the split is the
+    first token after the recall text, so the observation window is the end of the model's own recall."""
+    kw = {"date_string": date_string} if date_string else {}
+    recall = recall.strip()
+    msgs = [{"role": "user", "content": row["context"] + RECALL}, {"role": "assistant", "content": recall},
+            {"role": "user", "content": row["question"].strip()}]
+    text = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, **kw) + row["answer_prefix"]
+    enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
+    ids, offsets = enc.input_ids, enc.offset_mapping
+    q_at = text.rfind(row["question"].strip())
+    end = text.rfind(recall, 0, q_at) + len(recall) if recall else -1
+    if not recall or end < len(recall) or q_at <= 0:
+        at = q_at                     # no usable recall: compress before the question, as in agnostic mode
+    else:
+        at = end
+    if at <= 0:
+        raise ValueError("question not found in the rendered prompt")
+    split = next(i for i, (_, stop) in enumerate(offsets) if stop > at)   # first token after the recall
+    return ids, split
 
 
 def prompt_split(tok, row, date_string=None, mode="agnostic"):

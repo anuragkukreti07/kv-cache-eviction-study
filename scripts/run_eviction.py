@@ -327,6 +327,8 @@ def main():
         attempted[stage] += 1
         print(f"[{stage}] {method['method']} {coordinates}: {row['status']}", flush=True)
 
+    recall_memo = {}
+
     def generation(ids, spec, count, stop=None, probe=None, compress_at=None):
         result = evicting_generate(model, ids, count, dev, spec,
                                       prefill_chunk=cfg["eviction"]["prefill_chunk"], eos_ids=stop,
@@ -456,11 +458,26 @@ def main():
                     split = None
                     if mode == "aware":
                         ids = ruler_mod.prompt_ids(tok, row, FIXED_DATE)
+                    elif mode == "recall":   # phase 3: the model's own fact list is the stand-in question
+                        rkey = (row["task"], row["sample"], len(row["context"]))
+                        if rkey not in recall_memo:
+                            first = ruler_mod.recall_prompt_ids(tok, row, FIXED_DATE)
+                            res = evicting_generate(model, torch.tensor([first], device=dev),
+                                                    cfg["ruler"].get("recall_tokens", 32), dev,
+                                                    EvictionSpec(policy="full"),
+                                                    prefill_chunk=cfg["eviction"]["prefill_chunk"], eos_ids=eos)
+                            recall_memo[rkey] = tok.decode(res["tokens"][0], skip_special_tokens=True)
+                        ids, split = ruler_mod.prompt_recall(tok, row, recall_memo[rkey], FIXED_DATE)
                     else:   # phase 2c: compress before the question is read
                         ids, split = ruler_mod.prompt_split(tok, row, FIXED_DATE, mode)
                     result = generation(torch.tensor([ids], device=dev), spec, row["max_new_tokens"], eos,
                                         compress_at=split)
                     result["compress_at"] = split
+                    if mode == "recall":
+                        rec = recall_memo[(row["task"], row["sample"], len(row["context"]))]
+                        result["recall"] = rec
+                        # if the model's own recall already contains an answer, the question can be answered from it
+                        result["recall_has_answer"] = any(a.lower() in rec.lower() for a in row["answer"])
                     answer = tok.decode(result.pop("tokens")[0], skip_special_tokens=True)
                     for key in ("retained_positions", "prefill_retained_positions", "decode_step_ms"):
                         result.pop(key, None)

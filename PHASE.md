@@ -1,25 +1,26 @@
-# Phase 2c (9 to 10 Nov): compression before the question is known
+# Phase 3 (10 Nov): the kernel inside the model, and self-recall
 
-Adds query-agnostic mode (compress at the end of the context, before the question) and probe mode (a fixed generic stand-in question); includes the whitespace fix for Llama's chat template.
+Adds kvstudy/e2e.py (packed cache + kernel v2 inside a Hugging Face model), end-to-end accuracy and throughput benchmarks, and the self-recall mode.
 
-This folder is the complete code exactly as it ran for this phase. The overview of every phase is in `PHASES_OVERVIEW.md`; this phase's results are in `phase2c_results.zip`.
+This folder is the complete code exactly as it ran for this phase. The overview of every phase is in `docs/PHASES.md`; this phase's results are shared separately (`Team20_phase3_results.zip`).
 
-## Changes since phase2b
+## Changes since phase2c
 
 **Added:**
 
-- `configs/p2c_llama3b_agnostic.yaml`
-- `configs/p2c_llama3b_probe.yaml`
-- `configs/p2c_llama8b_agnostic.yaml`
-- `configs/p2c_qwen3b_agnostic.yaml`
-- `configs/p2c_qwen3b_probe.yaml`
-- `tests/test_phase2c.py`
-- `turing/RUN_PHASE2C.md`
-- `turing/job_phase2c.sh`
+- `configs/p3_llama3b_recall.yaml`
+- `configs/p3_llama8b_recall.yaml`
+- `configs/p3_qwen3b_recall.yaml`
+- `kvstudy/e2e.py`
+- `scripts/e2e_accuracy.py`
+- `scripts/e2e_bench.py`
+- `tests/test_e2e.py`
+- `tests/test_phase3_recall.py`
+- `turing/RUN_PHASE3.md`
+- `turing/job_phase3.sh`
 
 **Changed:**
 
-- `kvstudy/eviction_generation.py`
 - `kvstudy/workloads/ruler.py`
 - `scripts/run_eviction.py`
 - `turing/turing_run.ps1`
@@ -30,13 +31,14 @@ This folder is the complete code exactly as it ran for this phase. The overview 
 pip install -r requirements.txt -r requirements-dev.txt
 python tests/make_tiny_model.py      # builds tests/tiny_llama, needed by the tests
 python -m pytest -q tests
-TRITON_INTERPRET=1 python -m pytest -q tests/test_kernel_interp.py
+TRITON_INTERPRET=1 python -m pytest -q tests/test_kernel_interp.py tests/test_e2e.py
 ```
 
 ## How it was run (Turing, L40S)
 
 ```
-turing/turing_run.ps1 (see turing/RUN_PHASE2C.md); the job is turing/job_phase2c.sh
-python scripts/run_eviction.py --config configs/p2c_llama3b_agnostic.yaml
-python scripts/phase2_report.py results/p2c_v2/p2c_* --out results/p2c_v2/phase2c_report
+turing/turing_run.ps1 (see turing/RUN_PHASE3.md); the job is turing/job_phase3.sh
+python scripts/e2e_accuracy.py --config configs/p2b_llama3b.yaml --out results/p3/e2e_accuracy --per-task 4
+python scripts/e2e_bench.py --config configs/p2b_llama3b.yaml --out results/p3/e2e_speed
+python scripts/run_eviction.py --config configs/p3_llama3b_recall.yaml
 ```
