@@ -6,8 +6,8 @@ This file explains the project phase by phase: the problem we were trying to sol
 
 **Where things are**
 
-- **Code:** this branch has one commit per phase, tagged `phase1`, `phase2a`, `phase2b` and `phase2c`. To see the code as it ran in a phase, run `git checkout phase2b`, for example. To see what a phase changed, run `git diff phase2a phase2b`. Each phase's `PHASE.md` lists the files it added or changed.
-- **Results** are shared separately as one zip, with one folder per phase (`1`, `2A`, `2B`, `2C`). Each folder holds that phase's SLURM logs, raw measurements, reports and figures. Nothing is mixed between phases.
+- **Code:** this branch has one commit per phase, tagged `phase1`, `phase2a`, `phase2b`, `phase2c` and `phase3`. To see the code as it ran in a phase, run `git checkout phase2b`, for example. To see what a phase changed, run `git diff phase2a phase2b`. Each phase's `PHASE.md` lists the files it added or changed.
+- **Results** are shared separately as one zip, with one folder per phase (`1`, `2A`, `2B`, `2C`, `3`). Each folder holds that phase's SLURM logs, raw measurements, reports and figures. Nothing is mixed between phases.
 - No passwords, keys or tokens are in the repository. The cluster launcher logs in with an SSH key.
 
 | Phase | Dates | Code (tag) | Results folder |
@@ -16,6 +16,7 @@ This file explains the project phase by phase: the problem we were trying to sol
 | 2a | 6 to 8 Nov | `phase2a` | `2A/` |
 | 2b | 8 to 9 Nov | `phase2b` | `2B/` |
 | 2c | 9 to 10 Nov | `phase2c` | `2C/` |
+| 3 | 10 Nov | `phase3` | `3/` |
 
 ---
 
@@ -26,8 +27,9 @@ This file explains the project phase by phase: the problem we were trying to sol
 3. [Phase 2a: tiered precision vs uniform quantization, and kernel v1](#3-phase-2a-tiered-precision-vs-uniform-quantization-and-kernel-v1)
 4. [Phase 2b: rank with the question; hybrids; kernel v2](#4-phase-2b-rank-with-the-question-hybrids-kernel-v2)
 5. [Phase 2c: compress before the question is known](#5-phase-2c-compress-before-the-question-is-known)
-6. [What it adds up to so far](#6-what-it-adds-up-to-so-far)
-7. [How to read a results folder](#7-how-to-read-a-results-folder)
+6. [Phase 3: the kernel inside the model, and self-recall](#6-phase-3-the-kernel-inside-the-model-and-self-recall)
+7. [What it adds up to](#7-what-it-adds-up-to)
+8. [How to read a results folder](#8-how-to-read-a-results-folder)
 
 ---
 
@@ -297,14 +299,59 @@ In real use, a long document is often cached once and asked several questions la
 
 ---
 
-## 6. What it adds up to so far
+## 6. Phase 3: the kernel inside the model, and self-recall
+
+**Code:** tag `phase3` · **Results:** `3/` (the phase 3 results zip) · 10 Nov
+
+### What we were trying to do
+
+1. **Do the savings survive in real generation?** (RQ3 from the proposal.) Until now, the kernel had been timed one layer at a time, and accuracy runs had only simulated low-bit storage.
+2. **Can the model's own fact list stand in for the question?** Recent papers use the model's own short continuation as the stand-in query.
+
+### What the code adds
+
+| File | Role |
+|---|---|
+| `kvstudy/e2e.py` | A Hugging Face cache class holding the real packed layout per layer: FP16 sinks, packed 32-token pages, and a preallocated FP16 tail for the newest prompt tokens and every generated token. It replaces each attention layer's decode step with three parts: kernel v2 over the pages, exact attention over the tail, and one log-sum-exp merge. The launch plan is computed once, so no step waits on the CPU. Three backends run on the same cache: `fused`, `naive` (unpack, then SDPA) and `sdpa` (preallocated FP16) |
+| `scripts/e2e_accuracy.py` | Real RULER prompts: prefill once in FP16, rebuild the cache in each format (FP16; INT8, INT4 and INT2 with the kernel; INT4 and INT2 unpacked), generate greedily, score |
+| `scripts/e2e_bench.py` | Whole-model decode speed and memory: 3 models × 4K, 16K and 30K tokens × batch doubling until out of memory × 9 formats. The cache is filled with random values in the real layout (speed doesn't depend on the values) |
+| `scripts/run_eviction.py`, `ruler.py` | `mode: recall`: before the question, the model lists the facts it saw (32 tokens), the cache is compressed with that list as the observation window, and the real question then arrives as a second turn |
+| `tests/test_e2e.py`, `test_phase3_recall.py` | Inside a real forward pass: the fused path gives exactly the same tokens as the naive path (Llama and Qwen; INT4, INT2, tier mix); all-FP16 pages match a plain FP16 cache; the page layout matches the accuracy runs |
+| `configs/p3_*_recall.yaml`, `turing/job_phase3.sh` | The 3-job chain |
+
+### Output (phase 3 results)
+
+| Folder | Contents |
+|---|---|
+| `e2e_accuracy/{model}.jsonl` | One line per prompt × format: answer, tokens, score, ms/token |
+| `e2e_speed/{model}.jsonl` | One line per context × batch × format: ms/step, tokens/s, cache bytes, peak memory, or "oom" |
+| `p3_{llama3b,qwen3b,llama8b}_recall/` | Self-recall runs, including whether the recall already contained the answer |
+| `phase3_report/` | Overview with paired CIs |
+| `figures/` | Best throughput per model and context; throughput vs batch (Llama-8B, 16K) |
+| `logs/` | SLURM logs (jobs 63001 to 63003) |
+
+### What the results mean
+
+- **The kernel is correct inside the model.** Its tokens are identical to the unpack path on 97 to 100% of prompts, and the RULER scores are the same.
+- **INT4 is lossless with real packed bytes on all three models** (Llama-3B 83.8 vs 84.8; Qwen-3B 86.6 vs 85.9; Llama-8B 94.9 vs 94.9). INT2 is fine on both Llamas but not on Qwen, as in the simulated runs.
+- **Decode throughput is 1.9 to 4.1× FP16 on one L40S** at medium and long contexts. Most of the gain comes from capacity: the cache shrinks to 32% (INT4) or 19% (INT2), so **4 to 8× more sequences fit**. Each step is also 1.2 to 1.6× faster at the same batch. Unpacking first is about **24× slower** than the kernel end to end.
+- **Honest limits:**
+  - at batch 1 the kernel path is slower than FP16 (31 vs 22 ms/token), because of launch overhead;
+  - prefill is unchanged;
+  - the gains come from reading fewer bytes, not from beating FlashAttention at FP16.
+- **Self-recall** helps SnapKV a lot (+26 to +32 over hidden-question mode), and hybrids still beat SnapKV by +15 to +21. But no stand-in comes close to the real question: at 12.5% the best hybrid stays 12 to 18 points below FP16.
+
+---
+
+## 7. What it adds up to
 
 | Situation | Best strategy (our data) |
 |---|---|
 | Memory ≥ 25% of FP16 | **Uniform INT3/INT4.** Matches FP16 and needs no ranking |
 | 12.5%, question known | **Hybrid** (select with the question, store at INT3/INT4). FP16 level on both Llama models; +10 to +23 over SnapKV |
 | 12.5%, question unknown | **Hybrid.** +34 to +46 over SnapKV, but still 20 to 30 below FP16 |
-| Speed | A **fused kernel is required:** unpacking first is 2 to 40× slower per layer. Kernel v2 is up to 2.4× faster than FP16 attention per layer |
+| Speed | A **fused kernel is required:** unpacking first is 2 to 40× slower per layer and about 24× slower end to end. With the kernel inside the model, INT4 decodes 1.9 to 4.1× faster than FP16 at medium and long contexts |
+| Question unknown, better stand-in | Self-recall helps eviction (+26 to +32 for SnapKV) but stays 12 to 18 points below FP16 at 12.5%; storing at INT4 needs no stand-in |
 
 **Thesis:** *delete only what the memory budget forces you to delete, quantize the rest, and fuse the unpacking into attention.*
 
@@ -314,7 +361,7 @@ In real use, a long document is often cached once and asked several questions la
 - the ranking-signal ablation;
 - the deletion-sensitivity finding;
 - two replications;
-- a profiled and fixed Triton kernel.
+- a profiled and fixed Triton kernel, measured end to end inside the model (identical answers to the unpack path; 1.9 to 4.1× FP16 throughput).
 
 **What we don't claim:** that the hybrid design is new (RDKV and HqeKV published it).
 
@@ -328,14 +375,15 @@ In real use, a long document is often cached once and asked several questions la
 | 2a | | | |
 | 2b | | | |
 | 2c | | | |
+| 3 | | | |
 
 ---
 
-## 7. How to read a results folder
+## 8. How to read a results folder
 
 - **`measurements.jsonl`**: one JSON object per line. It holds one result for one prompt × method × stage (needle, perplexity, follow-up, RULER), with the answer, the score and the bytes used relative to FP16.
 - **`manifest.json`**: the fingerprint, a hash of the code, config, model commit and data. A rerun with different code refuses to write into the folder, so results from different code never mix.
 - **`completion.json`**: which stages finished.
 - **`report/`** and **`phase*_report/phase2_overview.md`**: the tables used above, with paired bootstrap 95% CIs. **`phase2_methods.csv`** has one row per method with its memory and scores.
 - **`logs/job_<id>.out`**: the SLURM output of each job: setup, progress and any errors.
-- To regenerate a report from the raw files, check out the matching tag and run `python scripts/phase2_report.py` (phases 2a to 2c) or `python scripts/eviction_report.py` (phase 1). Each phase's `PHASE.md` gives the exact command.
+- To regenerate a report from the raw files, check out the matching tag and run `python scripts/phase2_report.py` (phases 2a to 3) or `python scripts/eviction_report.py` (phase 1). Each phase's `PHASE.md` gives the exact command.
