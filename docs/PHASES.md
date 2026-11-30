@@ -4,10 +4,12 @@
 
 This file explains the project phase by phase: the problem we were trying to solve, what the code does, what was produced and what the results mean.
 
+For the full story (every concept explained from scratch, all numbers, figures, and the kernel in depth), read [`PROJECT_STORY.md`](PROJECT_STORY.md).
+
 **Where things are**
 
-- **Code:** this branch has one commit per phase, tagged `phase1`, `phase2a`, `phase2b`, `phase2c` and `phase3`. To see the code as it ran in a phase, run `git checkout phase2b`, for example. To see what a phase changed, run `git diff phase2a phase2b`. Each phase's `PHASE.md` lists the files it added or changed.
-- **Results** are shared separately as one zip, with one folder per phase (`1`, `2A`, `2B`, `2C`, `3`). Each folder holds that phase's SLURM logs, raw measurements, reports and figures. Nothing is mixed between phases.
+- **Code:** this branch has one commit per phase, tagged `phase1`, `phase2a`, `phase2b`, `phase2c`, `phase3` and `phase4`. To see the code as it ran in a phase, run `git checkout phase2b`, for example. To see what a phase changed, run `git diff phase2a phase2b`. Each phase's `PHASE.md` lists the files it added or changed.
+- **Results** are shared separately as one zip, with one folder per phase (`1`, `2A`, `2B`, `2C`, `3`; phase 4 in its own zip, folder `4/`). Each folder holds that phase's SLURM logs, raw measurements, reports and figures. Nothing is mixed between phases.
 - No passwords, keys or tokens are in the repository. The cluster launcher logs in with an SSH key.
 
 | Phase | Dates | Code (tag) | Results folder |
@@ -17,6 +19,7 @@ This file explains the project phase by phase: the problem we were trying to sol
 | 2b | 8 to 9 Nov | `phase2b` | `2B/` |
 | 2c | 9 to 10 Nov | `phase2c` | `2C/` |
 | 3 | 10 Nov | `phase3` | `3/` |
+| 4 (Evaluation 2 feedback) | 29 to 30 Nov | `phase4` | `4/` |
 
 ---
 
@@ -28,8 +31,9 @@ This file explains the project phase by phase: the problem we were trying to sol
 4. [Phase 2b: rank with the question; hybrids; kernel v2](#4-phase-2b-rank-with-the-question-hybrids-kernel-v2)
 5. [Phase 2c: compress before the question is known](#5-phase-2c-compress-before-the-question-is-known)
 6. [Phase 3: the kernel inside the model, and self-recall](#6-phase-3-the-kernel-inside-the-model-and-self-recall)
-7. [What it adds up to](#7-what-it-adds-up-to)
-8. [How to read a results folder](#8-how-to-read-a-results-folder)
+7. [Phase 4: answering the Evaluation 2 feedback](#7-phase-4-answering-the-evaluation-2-feedback)
+8. [What it adds up to](#8-what-it-adds-up-to)
+9. [How to read a results folder](#9-how-to-read-a-results-folder)
 
 ---
 
@@ -343,14 +347,62 @@ In real use, a long document is often cached once and asked several questions la
 
 ---
 
-## 7. What it adds up to
+## 7. Phase 4: answering the Evaluation 2 feedback
+
+**Code:** tag `phase4` · **Results:** `4/` (the phase 4 results zip) · 29 to 30 Nov
+
+### What we were trying to do
+
+The Evaluation 2 feedback asked for three things:
+
+1. Put the fused kernel inside the complete model and measure end-to-end speed, batch capacity and real memory: done in phase 3.
+2. Test a model-generated summary as a better signal for what to keep when the question is unknown.
+3. Develop the INT3 path, lower register usage and a full-decode CUDA graph.
+
+### What the code adds (see `PHASE.md` for the full file list)
+
+| File | Role |
+|---|---|
+| `kvstudy/quant.py`, `kvstudy/kernels/tiered_attn.py` | **INT3 pages:** each 3-bit code stored as two bit planes (2-bit + 1-bit) in one row, exactly 3 bits per value; kernel v2 unpacks both planes with the same 32-bit-word trick as INT2 |
+| `kvstudy/e2e.py` | **Graph mode:** the decode step with fixed shapes (GPU-side length, masked FP16 tail, `index_copy_` writes), so the whole step (all layers, logits, argmax, cache update) can be captured once in a CUDA graph and replayed; launch options (warps, stages, register cap) for the sweep |
+| `scripts/p4_kernel.py` | INT3 correctness and speed; the register / occupancy sweep (864 configurations), with registers, spills and occupancy from the compiled kernel |
+| `scripts/p4_graph_bench.py` | Whole-model decode, eager vs CUDA graph, FP16 vs INT4 vs INT3, batch 1 to 32; checks the graph gives the same tokens |
+| `configs/p4_*_recall{64,128,128w}.yaml` | Self-recall with 64- and 128-token summaries; `128w` widens the scorer window to the whole summary |
+| `turing/job_phase4.sh` | Fresh setup (node13's disk had been wiped), then all steps in priority order, resumable |
+| `kvstudy/energy.py`, `scripts/p4_energy.py`, `scripts/p4_energy_report.py`, `turing/job_phase4_energy.sh` | **Energy add-on:** GPU board energy per generated token from NVML's energy counter (no extra package), FP16 vs INT4/INT3 + kernel + CUDA graph, 3 rounds with rotated order; run with `turing_run.ps1 -Phase4Energy` |
+
+### Output (results folder `4/`)
+
+| Folder | Contents |
+|---|---|
+| `kernel/` | `correctness.json`, `int3_speed.csv`, `sweep.csv`, `sweep_summary.json`, Nsight profiles (default vs best) |
+| `graph/` | Per model: ms per step and tokens/s for every format, eager and graphed; `*_graph_check.jsonl` |
+| `e2e_speed_int3/`, `e2e_accuracy_int3/` | INT3 end to end |
+| `p4_*_recall*` | Longer-summary runs (`measurements.jsonl` stores every summary and whether it contained the answer) |
+| `energy/` | Energy add-on: `energy_summary.md`/`.csv`, every measurement per model (`*.jsonl`), GPU state before/after |
+| `phase4_report/`, `analysis/`, `figures/` | Tables with CIs, the per-task and leakage analyses, figures |
+
+### What the results mean
+
+- **INT3:** correct (18/18 checks) and **lossless end to end** on all three models (84.9 / 86.2 / 94.6 vs FP16 84.8 / 85.9 / 94.9), at **25% of FP16 memory** and INT4's speed (1.9 to 2.7× FP16 throughput). The kernel's speed doesn't improve with fewer bytes, which confirms it is limited by unpacking work.
+- **Registers:** capping registers raises occupancy but **spills and slows the kernel** (INT2 0.61 → 0.76 ms). **2 warps per block is 1.23 to 1.48× faster** on every case, making the kernel 2.4 to 3.4× faster than FP16 attention per layer. Nsight: the faster setting has *lower* occupancy, so the limit is instruction throughput, not occupancy.
+- **CUDA graph:** the captured step gives the same tokens as normal decoding (17/18 checks; 96% in the 18th). At batch 1, our path goes from 1.6× *slower* than FP16 to **1.4 to 1.7× faster** on the 3B models (Llama-3B 4K: 13.1 vs 19.3 ms/token), and ties on Llama-8B (its weight reads alone take ~21.5 ms).
+- **Model-generated summary:**
+  - A 32-token summary is a real signal for facts it can name (single facts, variable chains: SnapKV 28 → 77 and 23 → 82), not for free-form questions or facts among many similar keys.
+  - Longer summaries mostly **copy the answer into the conversation** (21 to 57% of prompts at 128 tokens). Where they don't, a scorer that reads the whole summary adds only about +6 points.
+  - No summary closes the 12 to 18 point gap to FP16 at 12.5% memory. Quantizing needs no summary at all.
+- **Energy (measured, NVML, 270 runs):** 1.03 to 1.5× less energy per token than FP16 at the same batch (Llama-8B at batch 1 is a tie, within 4%), and **1.1 to 2.3× more tokens per joule** at each format's best batch (largest at 16K, where FP16 runs out of memory first). Power barely changes between formats, so energy follows time; INT3 uses the same energy as INT4 and saves memory instead.
+
+---
+
+## 8. What it adds up to
 
 | Situation | Best strategy (our data) |
 |---|---|
-| Memory ≥ 25% of FP16 | **Uniform INT3/INT4.** Matches FP16 and needs no ranking |
+| Memory ≥ 25% of FP16 | **Uniform INT3/INT4.** Matches FP16 and needs no ranking; INT3 is now lossless with real packed bytes through our kernel |
 | 12.5%, question known | **Hybrid** (select with the question, store at INT3/INT4). FP16 level on both Llama models; +10 to +23 over SnapKV |
 | 12.5%, question unknown | **Hybrid.** +34 to +46 over SnapKV, but still 20 to 30 below FP16 |
-| Speed | A **fused kernel is required:** unpacking first is 2 to 40× slower per layer and about 24× slower end to end. With the kernel inside the model, INT4 decodes 1.9 to 4.1× faster than FP16 at medium and long contexts |
+| Speed | A **fused kernel is required:** unpacking first is 2 to 40× slower per layer and about 24× slower end to end. With the kernel inside the model, INT4 and INT3 decode 1.9 to 4.1× faster than FP16 at medium and long contexts; with the whole step in a CUDA graph, even batch 1 is faster than FP16 on the 3B models |
 | Question unknown, better stand-in | Self-recall helps eviction (+26 to +32 for SnapKV) but stays 12 to 18 points below FP16 at 12.5%; storing at INT4 needs no stand-in |
 
 **Thesis:** *delete only what the memory budget forces you to delete, quantize the rest, and fuse the unpacking into attention.*
@@ -361,7 +413,7 @@ In real use, a long document is often cached once and asked several questions la
 - the ranking-signal ablation;
 - the deletion-sensitivity finding;
 - two replications;
-- a profiled and fixed Triton kernel, measured end to end inside the model (identical answers to the unpack path; 1.9 to 4.1× FP16 throughput).
+- a profiled, fixed and tuned Triton kernel with an INT3 path, measured end to end inside the model (identical answers to the unpack path; 1.9 to 4.1× FP16 throughput; faster than FP16 at batch 1 with a CUDA graph).
 
 **What we don't claim:** that the hybrid design is new (RDKV and HqeKV published it).
 
@@ -376,14 +428,15 @@ In real use, a long document is often cached once and asked several questions la
 | 2b | | | |
 | 2c | | | |
 | 3 | | | |
+| 4 | | | |
 
 ---
 
-## 8. How to read a results folder
+## 9. How to read a results folder
 
 - **`measurements.jsonl`**: one JSON object per line. It holds one result for one prompt × method × stage (needle, perplexity, follow-up, RULER), with the answer, the score and the bytes used relative to FP16.
 - **`manifest.json`**: the fingerprint, a hash of the code, config, model commit and data. A rerun with different code refuses to write into the folder, so results from different code never mix.
 - **`completion.json`**: which stages finished.
 - **`report/`** and **`phase*_report/phase2_overview.md`**: the tables used above, with paired bootstrap 95% CIs. **`phase2_methods.csv`** has one row per method with its memory and scores.
 - **`logs/job_<id>.out`**: the SLURM output of each job: setup, progress and any errors.
-- To regenerate a report from the raw files, check out the matching tag and run `python scripts/phase2_report.py` (phases 2a to 3) or `python scripts/eviction_report.py` (phase 1). Each phase's `PHASE.md` gives the exact command.
+- To regenerate a report from the raw files, check out the matching tag and run `python scripts/phase2_report.py` (phases 2a to 4) or `python scripts/eviction_report.py` (phase 1). Each phase's `PHASE.md` gives the exact command.
