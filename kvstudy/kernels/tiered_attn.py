@@ -110,7 +110,7 @@ if HAVE_TRITON:
         m_i = tl.full([GPAD], float("-inf"), tl.float32)
         l_i = tl.zeros([GPAD], tl.float32)
         acc = tl.zeros([GPAD, D], tl.float32)
-        if BITS != 16:
+        if BITS != 16 and BITS != 3:
             PW: tl.constexpr = PS // 4                  # packed 32-bit words per row
             rw = tl.arange(0, PW)
             rk = tl.arange(0, KPB)                      # codes per byte
@@ -118,12 +118,41 @@ if HAVE_TRITON:
             # code of channel k*PS + 4*w + t = (word[w] >> (8*t + BITS*k)) & MASK
             shifts = (rk[:, None, None] * BITS + rt[None, None, :] * 8)[None, :, :, :]
             rng = tl.arange(0, NG)
+        if BITS == 3:
+            # phase 4: two bit planes per row: low 2 bits (D/16 words, INT2 layout), then the high bit (D/32 words)
+            PW2: tl.constexpr = D // 16
+            PW1: tl.constexpr = D // 32
+            PWT: tl.constexpr = PW2 + PW1
+            rw2 = tl.arange(0, PW2)
+            rw1 = tl.arange(0, PW1)
+            rt3 = tl.arange(0, 4)
+            sh2 = (tl.arange(0, 4)[:, None, None] * 2 + rt3[None, None, :] * 8)[None, :, :, :]
+            sh1 = (tl.arange(0, 8)[:, None, None] + rt3[None, None, :] * 8)[None, :, :, :]
+            rng = tl.arange(0, NG)
         for i in range(first, last):
             pg = tl.load(Tab + bh * maxp + i).to(tl.int64)
             if BITS == 16:
                 k = tl.load(Kd + pg * P * D + rp[:, None] * D + rd[None, :])
                 v = tl.load(Vd + pg * P * D + rp[:, None] * D + rd[None, :])
                 s = tl.dot(q.to(tl.float16), tl.trans(k))
+            elif BITS == 3:
+                krow = Kd + pg * P * PWT + rp[:, None] * PWT
+                k2 = tl.load(krow + rw2[None, :])
+                k1 = tl.load(krow + PW2 + rw1[None, :])
+                kc = (tl.reshape((k2[:, None, :, None] >> sh2) & 3, [P, D])
+                      | (tl.reshape((k1[:, None, :, None] >> sh1) & 1, [P, D]) << 2)).to(tl.float16)
+                ks = tl.load(Ks + pg * D + rd).to(tl.float32)
+                kz = tl.load(Kz + pg * D + rd).to(tl.float32)
+                s = tl.dot((q * ks[None, :]).to(tl.float16), tl.trans(kc)) + tl.sum(q * kz[None, :], 1)[:, None]
+                vrow = Vd + pg * P * PWT + rp[:, None] * PWT
+                v2 = tl.load(vrow + rw2[None, :])
+                v1 = tl.load(vrow + PW2 + rw1[None, :])
+                vc = (tl.reshape((v2[:, None, :, None] >> sh2) & 3, [P, D])
+                      | (tl.reshape((v1[:, None, :, None] >> sh1) & 1, [P, D]) << 2)).to(tl.float16)
+                goff = pg * P * NG + rp[:, None] * NG + rng[None, :]
+                vs = tl.reshape(tl.broadcast_to(tl.load(Vs + goff)[:, :, None], [P, NG, 32]), [P, D])
+                vz = tl.reshape(tl.broadcast_to(tl.load(Vz + goff)[:, :, None], [P, NG, 32]), [P, D])
+                v = vc * vs + vz
             else:
                 kw = tl.load(Kd + pg * P * PW + rp[:, None] * PW + rw[None, :])                    # [P, PW] int32
                 kc = tl.reshape((kw[:, None, :, None] >> shifts) & MASK, [P, D]).to(tl.float16)

@@ -72,8 +72,11 @@ def synthetic_paged(b, kvh, n_pages, d, mix, device, seed=0):
 class PagedPlan:
     """Kernel-v2 launches for one layer's packed pages, planned once (no host sync per step)."""
 
-    def __init__(self, paged, hq, num_warps=4, target_programs=568):
+    def __init__(self, paged, hq, num_warps=4, target_programs=568, num_stages=None, maxnreg=None):
         b, kvh, _, d = paged.shape
+        # phase 4: optional compiler options for the register / occupancy sweep (None = Triton's default)
+        self.extra = {k: v for k, v in (("num_stages", num_stages), ("maxnreg", maxnreg)) if v is not None}
+        self.compiled = None
         self.b, self.kvh, self.g, self.d = b, kvh, hq // kvh, d
         if self.g > T.GP:
             raise ValueError(f"at most {T.GP} query heads per KV head")
@@ -99,9 +102,10 @@ class PagedPlan:
         q = q.contiguous()
         bh = self.b * self.kvh
         d = self.d
+        compiled = {}
         for bits, pool, kd, vd, pps, nsp, base in self.launches:
             kpb = 1 if bits >= 8 else 8 // bits
-            T._partial_kernel_v2[(bh, nsp)](
+            compiled[bits] = T._partial_kernel_v2[(bh, nsp)](
                 q, kd, vd,
                 pool.ks if pool.ks is not None else self.dummy, pool.kz if pool.kz is not None else self.dummy,
                 pool.vs if pool.vs is not None else self.dummy, pool.vz if pool.vz is not None else self.dummy,
@@ -109,7 +113,9 @@ class PagedPlan:
                 q.stride(0), q.stride(1), pool.table.shape[1], self.total, base, pps, scale,
                 KVH=self.kvh, G=self.g, GPAD=T.GP, D=d, P=PAGE, BITS=bits, NG=max(1, d // VALUE_GROUP),
                 PS=d if bits >= 8 else d // kpb, PB=d * min(bits, 8) // 8, MASK=(1 << min(bits, 8)) - 1, KPB=kpb,
-                num_warps=self.num_warps)
+                num_warps=self.num_warps, **self.extra)
+        if self.compiled is None:
+            self.compiled = compiled
         return self.om, self.ol, self.oo
 
 
@@ -124,6 +130,27 @@ def dense_partial(q, k, v, scale):
     p = torch.exp(s - m[..., None])
     l = p.sum(-1)
     acc = torch.matmul(p, v.float())                                    # [B,KVH,G,D]
+    bh = b * kvh
+    mp = torch.full((bh, 1, T.GP), float("-inf"), device=q.device)
+    lp = torch.zeros((bh, 1, T.GP), device=q.device)
+    ap = torch.zeros((bh, 1, T.GP, d), device=q.device)
+    mp[:, 0, :g], lp[:, 0, :g], ap[:, 0, :g] = m.reshape(bh, g), l.reshape(bh, g), acc.reshape(bh, g, d)
+    return mp, lp, ap
+
+
+def dense_partial_masked(q, k, v, valid, scale):
+    """dense_partial over a fixed-size FP16 buffer [B,KVH,C,D]; `valid` [C] bool marks the filled slots.
+    Shapes never change from step to step, so this can be recorded once in a CUDA graph (phase 4)."""
+    b, hq, d = q.shape
+    kvh = k.shape[1]
+    g = hq // kvh
+    qg = q.view(b, kvh, g, d).float()
+    s = torch.matmul(qg, k.float().transpose(-1, -2)) * scale
+    s = s.masked_fill(~valid, float("-inf"))
+    m = s.amax(-1)
+    p = torch.exp(s - m[..., None])
+    l = p.sum(-1)
+    acc = torch.matmul(p, v.float())
     bh = b * kvh
     mp = torch.full((bh, 1, T.GP), float("-inf"), device=q.device)
     lp = torch.zeros((bh, 1, T.GP), device=q.device)
@@ -149,8 +176,14 @@ class E2ELayer(DynamicLayer):
         self.dtype, self.device, self.is_initialized = tail_k.dtype, tail_k.device, True
         self.keys = tail_k[:, :, :tail_len]      # for anything in transformers that inspects .keys
         self.values = tail_v[:, :, :tail_len]
+        self.graph = None                        # phase 4: (shared length tensor, arange) once graph mode is on
 
     def update(self, key_states, value_states, *args, **kwargs):
+        if self.graph is not None:               # graph mode: write at the GPU-side length, shapes stay fixed
+            tlen, _ = self.graph
+            self.tail_k.index_copy_(2, tlen, key_states.to(self.tail_k.dtype))
+            self.tail_v.index_copy_(2, tlen, value_states.to(self.tail_v.dtype))
+            return self.tail_k, self.tail_v
         n = key_states.shape[-2]
         end = self.tail_len + n
         if end > self.tail_k.shape[2]:
@@ -184,8 +217,14 @@ class StaticLayer(DynamicLayer):
         self.k_buf, self.v_buf, self.length = k_buf, v_buf, length
         self.dtype, self.device, self.is_initialized = k_buf.dtype, k_buf.device, True
         self.keys, self.values = k_buf[:, :, :length], v_buf[:, :, :length]
+        self.graph = None
 
     def update(self, key_states, value_states, *args, **kwargs):
+        if self.graph is not None:
+            tlen, _ = self.graph
+            self.k_buf.index_copy_(2, tlen, key_states.to(self.k_buf.dtype))
+            self.v_buf.index_copy_(2, tlen, value_states.to(self.v_buf.dtype))
+            return self.k_buf, self.v_buf
         n = key_states.shape[-2]
         end = self.length + n
         if end > self.k_buf.shape[2]:
@@ -224,6 +263,23 @@ class E2ECache(DynamicCache):
             paged, dense = paged + p, dense + dn
         return paged, dense
 
+    def enable_graph(self):
+        """Phase 4: switch every layer to fixed-shape updates driven by one GPU-side length (all layers share it,
+        since every layer holds the same number of tail tokens). Returns that length tensor; the decode step
+        advances it on the GPU, so a captured step can be replayed without the CPU touching the cache."""
+        first = self.layers[0]
+        length = first.tail_len if isinstance(first, E2ELayer) else first.length
+        buf = first.tail_k if isinstance(first, E2ELayer) else first.k_buf
+        tlen = torch.tensor([length], dtype=torch.long, device=buf.device)
+        ar = torch.arange(buf.shape[2], device=buf.device)
+        for layer in self.layers:
+            layer.graph = (tlen, ar)
+            kb, vb = (layer.tail_k, layer.tail_v) if isinstance(layer, E2ELayer) else (layer.k_buf, layer.v_buf)
+            kb[:, :, length:].zero_()            # unused slots are masked, but 0 * garbage (NaN) would still be NaN
+            vb[:, :, length:].zero_()
+        self.tlen = tlen
+        return tlen
+
 
 # ---- attention backends -------------------------------------------------------------------------------------------
 def _decode_query(module, query, scaling):
@@ -236,8 +292,13 @@ def fused_attention(module, query, key, value, attention_mask, scaling=None, dro
     layer = _ACTIVE.get().layers[module.layer_idx]
     q, scale = _decode_query(module, query, scaling)
     b, hq, d = q.shape
-    tk, tv = layer.tail_k[:, :, :layer.tail_len], layer.tail_v[:, :, :layer.tail_len]
-    dm, dl, da = dense_partial(q, tk, tv, scale)
+    if layer.graph is not None:                 # fixed-shape tail: attend to every slot up to the new token
+        tlen, ar = layer.graph
+        tk, tv = layer.tail_k, layer.tail_v
+        dm, dl, da = dense_partial_masked(q, tk, tv, ar <= tlen, scale)
+    else:
+        tk, tv = layer.tail_k[:, :, :layer.tail_len], layer.tail_v[:, :, :layer.tail_len]
+        dm, dl, da = dense_partial(q, tk, tv, scale)
     if layer.plan is not None:
         om, ol, oo = layer.plan.partials(q, scale)
         dm, dl, da = torch.cat((om, dm), 1), torch.cat((ol, dl), 1), torch.cat((oo, da), 1)
@@ -258,13 +319,28 @@ def naive_attention(module, query, key, value, attention_mask, scaling=None, dro
     return out.transpose(1, 2).contiguous(), None
 
 
+STATIC = "kvstudy_e2e_static"
+
+
+def static_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
+    """FP16 baseline in graph mode: SDPA over the whole preallocated buffer, masked by the GPU-side length."""
+    layer = _ACTIVE.get().layers[module.layer_idx]
+    q, scale = _decode_query(module, query, scaling)
+    tlen, ar = layer.graph
+    mask = (ar <= tlen)[None, None, None, :]
+    out = F.scaled_dot_product_attention(q[:, :, None], layer.k_buf, layer.v_buf, attn_mask=mask, scale=scale,
+                                         enable_gqa=True)
+    return out.transpose(1, 2).contiguous(), None
+
+
 @contextmanager
 def scoped_backend(model, cache, backend):
-    """Run model forwards with `backend` (fused / naive / sdpa) reading `cache`."""
+    """Run model forwards with `backend` (fused / naive / sdpa / static) reading `cache`."""
     if backend == "sdpa":
         yield
         return
-    name, fn = (FUSED, fused_attention) if backend == "fused" else (NAIVE, naive_attention)
+    name, fn = {"fused": (FUSED, fused_attention), "naive": (NAIVE, naive_attention),
+                "static": (STATIC, static_attention)}[backend]
     AttentionInterface.register(name, fn)
     settings = {}
     for module in model.modules():
@@ -390,4 +466,55 @@ def decode(model, cache, first, start_pos, steps, backend, eos_ids=None, timed=F
                 times.append(t0.elapsed_time(t1))
             tokens.append(nxt)
             del out
+    return torch.cat(tokens, 1), times
+
+
+@torch.no_grad()
+def decode_graph(model, cache, first, start_pos, steps, backend, capture=True, warmup=2, timed=False):
+    """Phase 4: greedy decode with the WHOLE decode step (all layers, MLPs, logits, argmax, cache write, position and
+    length updates) recorded once in a CUDA graph and replayed, so the CPU does no per-step work at all.
+
+    backend: "fused" (packed pages + kernel v2 + masked FP16 tail) or "static" (FP16 baseline: one preallocated
+    buffer, SDPA with a length mask). capture=False runs the very same step eagerly (used by the CPU tests to check
+    the fixed-shape path gives the same tokens as decode()). The first `warmup` steps always run eagerly (they compile
+    the Triton kernels and are real decode steps). Returns (tokens [B, steps+1], per-step ms)."""
+    if backend not in ("fused", "static"):
+        raise ValueError("graph decoding supports the fused and static backends")
+    kw = _logits_kw(model)
+    b = first.shape[0]
+    cache.enable_graph()
+    ids = first.clone()
+    pos = torch.full((b, 1), start_pos, device=first.device, dtype=torch.long)
+    tokens, times = [first], []
+
+    def step():
+        out = model(input_ids=ids, position_ids=pos, past_key_values=cache, use_cache=True, **kw)
+        ids.copy_(out.logits[:, -1].argmax(-1, keepdim=True))
+        pos.add_(1)
+        cache.tlen.add_(1)
+
+    def run(fn):
+        if timed:
+            torch.cuda.synchronize()
+            t0, t1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            t0.record()
+        fn()
+        if timed:
+            t1.record()
+            torch.cuda.synchronize()
+            times.append(t0.elapsed_time(t1))
+        tokens.append(ids.clone())
+
+    with scoped_backend(model, cache, backend):
+        n_eager = steps if not capture else min(warmup, steps)
+        for _ in range(n_eager):
+            run(step)
+        if capture and steps > n_eager:
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):        # uses its own side stream
+                step()                           # recorded, not executed
+            torch.cuda.synchronize()
+            for _ in range(steps - n_eager):
+                run(graph.replay)
     return torch.cat(tokens, 1), times

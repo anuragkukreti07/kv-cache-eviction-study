@@ -76,11 +76,16 @@ def fake_quant_values(v, bits, group=VALUE_GROUP):
 
 
 def pack(codes, bits):
-    """codes [..., D] uint8 (values < 2**bits) -> packed [..., D * bits / 8] uint8, planar layout."""
+    """codes [..., D] uint8 (values < 2**bits) -> packed [..., D * bits / 8] uint8, planar layout.
+
+    INT3 (phase 4) is two bit planes in one row: the low 2 bits packed as INT2 (D/4 bytes), then the high bit packed
+    as INT1 (D/8 bytes): exactly 3 bits per value, and each plane unpacks with the same shift-and-mask as INT2."""
     if bits == 8:
         return codes.contiguous()
-    if bits not in (2, 4):
-        raise ValueError("packing supports 2, 4 and 8 bits")
+    if bits == 3:
+        return torch.cat((pack(codes & 3, 2), pack(codes >> 2, 1)), -1)
+    if bits not in (1, 2, 4):
+        raise ValueError("packing supports 1, 2, 3, 4 and 8 bits")
     per = 8 // bits
     d = codes.shape[-1]
     if d % per:
@@ -95,6 +100,10 @@ def pack(codes, bits):
 def unpack(packed, bits, d):
     if bits == 8:
         return packed
+    if bits == 3:
+        lo = unpack(packed[..., :d // 4], 2, d)
+        hi = unpack(packed[..., d // 4:], 1, d)
+        return lo | (hi << 2)
     per = 8 // bits
     mask = (1 << bits) - 1
     parts = [((packed.to(torch.int32) >> (i * bits)) & mask) for i in range(per)]

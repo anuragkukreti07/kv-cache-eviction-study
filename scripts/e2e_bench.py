@@ -27,6 +27,8 @@ FORMATS = {
     "fused_t16_5_4_20_2_75": [(16, 0.05), (4, 0.20), (2, 0.75)],
     "fused_t4_50_2_50": [(4, 0.50), (2, 0.50)],
     "naive_u4": [(4, 1.0)],
+    "fused_u3": [(3, 1.0)],          # phase 4: INT3 pages (two bit planes) in kernel v2
+    "fused_t4_50_3_50": [(4, 0.50), (3, 0.50)],
 }
 
 
@@ -36,7 +38,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--contexts", type=int, nargs="+", default=[4096, 16384, 30720])
     ap.add_argument("--batches", type=int, nargs="+", default=[1, 4, 8, 16, 32, 64, 128])
-    ap.add_argument("--formats", nargs="+", default=list(FORMATS))
+    ap.add_argument("--formats", nargs="+", default=[f for f in FORMATS if f not in ("fused_u3", "fused_t4_50_3_50")])
     ap.add_argument("--steps", type=int, default=24)
     ap.add_argument("--warmup", type=int, default=4)
     ap.add_argument("--naive-max-tokens", type=int, default=131072, help="skip naive above this context x batch")
@@ -93,7 +95,7 @@ def main():
                     continue
                 if time.monotonic() > deadline:
                     print("[e2e] time budget reached", flush=True)
-                    return
+                    sys.exit(3)   # unfinished: the next job resumes this step
                 if fmt == "naive_u4" and n * b > args.naive_max_tokens:
                     continue
                 row = dict(model=name, context=n, batch=b, format=fmt, tokens_in_flight=n * b, steps=args.steps,

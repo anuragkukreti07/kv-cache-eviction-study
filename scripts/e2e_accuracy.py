@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 FORMATS = {"fp16": None, "fused_u8": [(8, 1.0)], "fused_u4": [(4, 1.0)], "naive_u4": [(4, 1.0)],
-           "fused_u2": [(2, 1.0)], "naive_u2": [(2, 1.0)]}
+           "fused_u2": [(2, 1.0)], "naive_u2": [(2, 1.0)],
+           "fused_u3": [(3, 1.0)], "naive_u3": [(3, 1.0)]}   # phase 4: INT3 pages (two bit planes)
 
 
 def main():
@@ -27,7 +28,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--lengths", type=int, nargs="+", default=[4096, 16384])
     ap.add_argument("--per-task", type=int, default=4)
-    ap.add_argument("--formats", nargs="+", default=list(FORMATS))
+    ap.add_argument("--formats", nargs="+", default=[f for f in FORMATS if not f.endswith("u3")])
     ap.add_argument("--minutes", type=float, default=10 ** 6)
     args = ap.parse_args()
 
@@ -65,7 +66,7 @@ def main():
                 continue
             if time.monotonic() > deadline:
                 print("[e2e-acc] time budget reached", flush=True)
-                return
+                sys.exit(3)   # unfinished: the next job resumes this step
             ids = torch.tensor([ruler.prompt_ids(tok, row, FIXED_DATE)], device=dev)
             kv, first = e2e.prefill_kv(model, ids)
             kv = [(k.half(), v.half()) for k, v in kv]
