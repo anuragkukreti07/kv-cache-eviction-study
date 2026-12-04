@@ -1,0 +1,13 @@
+{
+  "elapsed_seconds": 1714.1751869209984,
+  "errors": 0,
+  "methods": [
+    "kivi_res_f0.1"
+  ],
+  "rows": 304,
+  "stages": [
+    "needle",
+    "ppl"
+  ],
+  "time_budget_reached": false
+}

@@ -1,0 +1,9 @@
+method,kept_fp16|made_up,kept_quantized|abstain,kept_quantized|made_up
+soft_h2o_f0.05,0,1,7
+soft_h2o_f0.1,0,3,15
+soft_h2o_f0.25,0,2,9
+soft_h2o_f0.385,1,1,9
+soft_sink_window_f0.05,0,0,9
+soft_sink_window_f0.1,0,0,11
+soft_sink_window_f0.25,0,2,8
+soft_sink_window_f0.385,0,1,8

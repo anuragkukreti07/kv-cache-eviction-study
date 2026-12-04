@@ -1,0 +1,50 @@
+# Soft-eviction study (scripts/run_softevict.py). Same model, revision, FP16, chunked prefill (256),
+# greedy decoding, needle prompts and PPL windows as the existing Qwen grid at 4K
+# (experiment_results/ada/eviction_qwen_1080ti_b1_v1).
+run_name: softevict_qwen
+model: Qwen/Qwen2.5-3B-Instruct
+revision: aa8e72537993ba99e69dfaafa59ed015b17504d1
+fallback_models: []
+model_family: qwen2
+dtype: float16
+attn: sdpa
+attn_patch: true
+vram_fraction: 0.9
+device: cuda
+seed: 0
+trace:
+  depths: [0.0, 0.25, 0.5, 0.75, 1.0]
+  samples: 4                 # 20 prompts
+  max_new_tokens: 20
+needle:
+  context: 4096
+  depths: [0.0, 0.25, 0.5, 0.75, 1.0]
+  samples: 20                # 100 prompts; samples 0-19 are the existing grid's 4K prompts
+  max_new_tokens: 20
+ppl:
+  lengths: [4096]
+  segments: 4
+  chunk: 256
+  bos: true
+eviction:
+  ratios: [0.5, 0.25, 0.1, 0.05]
+  sink_tokens: 4
+  prefill_chunk: 256
+quant:
+  bits: [8, 4, 2]
+  group: 32
+soft:
+  policies: [h2o, sink_window]
+  bits: 2
+  window: 8
+  # FP16 share of the cache; the rest is INT2 (~18.75% of FP16 incl. scales). Totals ~22.8/26.9/39.1/50.0%.
+  # 0.1 matches hard 25%; 0.385 matches hard 50% exactly; 0.25 is the conservative "25% + rest INT2" pair.
+  fp16_fractions: [0.05, 0.1, 0.25, 0.385]
+kivi:
+  # KIVI-style control: INT2 everywhere except FP16 sinks and an FP16 recent window, no ranking.
+  bits: 2
+  fp16_fractions: [0.05, 0.1]     # FP16 tokens = soft_h2o_f0.05 / f0.1 (204 / 409 at 4K: 4 sinks + 200 / 405 recent)
+  residuals: [128]                # KIVI's default residual: 4 sinks + 128 recent
+  soft_random_fractions: [0.1]    # soft_h2o_f0.1 with random FP16 windows (sinks and recent half protected)
+controls:
+  hard_window_fractions: [0.1, 0.25]   # hard H2O with the same 8-token windows: isolates windowing from INT2

@@ -1,0 +1,25 @@
+{
+  "elapsed_seconds": 8512.850194775034,
+  "errors": 0,
+  "methods": [
+    "full_fp16",
+    "recent_r0.5",
+    "sink_window_r0.5",
+    "h2o_style_r0.5",
+    "recent_r0.25",
+    "sink_window_r0.25",
+    "h2o_style_r0.25",
+    "recent_r0.1",
+    "sink_window_r0.1",
+    "h2o_style_r0.1",
+    "recent_r0.05",
+    "sink_window_r0.05",
+    "h2o_style_r0.05"
+  ],
+  "rows": 3952,
+  "stages": [
+    "needle",
+    "ppl"
+  ],
+  "time_budget_reached": false
+}

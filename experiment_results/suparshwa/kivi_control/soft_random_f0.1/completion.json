@@ -1,0 +1,13 @@
+{
+  "elapsed_seconds": 1875.6653693830303,
+  "errors": 0,
+  "methods": [
+    "soft_random_f0.1"
+  ],
+  "rows": 304,
+  "stages": [
+    "needle",
+    "ppl"
+  ],
+  "time_budget_reached": false
+}

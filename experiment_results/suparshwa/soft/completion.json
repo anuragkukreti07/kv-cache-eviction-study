@@ -1,0 +1,20 @@
+{
+  "elapsed_seconds": 12550.730731835123,
+  "errors": 0,
+  "methods": [
+    "soft_h2o_f0.05",
+    "soft_h2o_f0.1",
+    "soft_h2o_f0.25",
+    "soft_h2o_f0.385",
+    "soft_sink_window_f0.05",
+    "soft_sink_window_f0.1",
+    "soft_sink_window_f0.25",
+    "soft_sink_window_f0.385"
+  ],
+  "rows": 2432,
+  "stages": [
+    "needle",
+    "ppl"
+  ],
+  "time_budget_reached": false
+}

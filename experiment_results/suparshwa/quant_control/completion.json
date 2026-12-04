@@ -1,0 +1,18 @@
+{
+  "elapsed_seconds": 8405.425002111588,
+  "errors": 0,
+  "methods": [
+    "full_scored",
+    "h2o_win8_r0.1",
+    "h2o_win8_r0.25",
+    "quant_int8",
+    "quant_int4",
+    "quant_int2"
+  ],
+  "rows": 1824,
+  "stages": [
+    "needle",
+    "ppl"
+  ],
+  "time_budget_reached": false
+}

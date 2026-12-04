@@ -28,6 +28,12 @@ def _forward(model, ids, cache, **kwargs):
                                 device=ids.device)[None, :]
     dtype = next(model.parameters()).dtype
     mask = cache.attention_mask(count, ids.device, dtype)
+    scope = getattr(cache, "attention_scope", None)
+    if scope is not None:
+        # Tiered caches (kvstudy.tiered) bring their own probability-reporting backend.
+        with scope(model):
+            return model(input_ids=ids, position_ids=position_ids, attention_mask=mask,
+                         past_key_values=cache, use_cache=True, **kwargs)
     if cache.spec.policy == "h2o":
         from kvstudy.h2o import scoped_h2o_attention
         with scoped_h2o_attention(model, cache):

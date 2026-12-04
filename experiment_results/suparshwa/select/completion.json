@@ -1,0 +1,20 @@
+{
+  "elapsed_seconds": 9872.680097667035,
+  "errors": 0,
+  "methods": [
+    "random_r0.5",
+    "snapkv_r0.5",
+    "random_r0.25",
+    "snapkv_r0.25",
+    "random_r0.1",
+    "snapkv_r0.1",
+    "random_r0.05",
+    "snapkv_r0.05"
+  ],
+  "rows": 2416,
+  "stages": [
+    "needle",
+    "ppl"
+  ],
+  "time_budget_reached": false
+}

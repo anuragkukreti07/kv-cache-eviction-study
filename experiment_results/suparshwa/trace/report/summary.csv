@@ -1,0 +1,1 @@
+method,family,ratio,bytes_ratio,n,accuracy,accuracy_strict,made_up,abstain,degenerate,miss_made_up_share,needle_kept_fp16,needle_kept_quantized,needle_partially_deleted,needle_deleted,acc_if_kept_fp16,acc_if_kept_quantized,acc_if_deleted,ppl,ppl_ratio,ttft_ms,tpot_ms
