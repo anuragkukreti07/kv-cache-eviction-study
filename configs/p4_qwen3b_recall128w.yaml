@@ -1,0 +1,158 @@
+# Phase 4 follow-up: 128-token self-recall with the SnapKV observation window widened from 32 to 128 queries, so the
+# scorer reads the WHOLE model-generated summary (with window 32 it only saw the summary's last 32 tokens).
+run_name: p4_qwen3b_recall128w
+model: Qwen/Qwen2.5-3B-Instruct
+revision: aa8e72537993ba99e69dfaafa59ed015b17504d1
+model_family: qwen2
+fallback_models: []
+dtype: float16
+attn: sdpa
+attn_patch: true
+vram_fraction: 0.9
+device: cuda
+seed: 0
+model_check: false
+context_priority:
+- 4096
+- 16384
+- 30720
+- 32768
+sweep:
+  contexts:
+  - 4096
+  batches:
+  - 1
+  decode_tokens: 8
+  trials: 1
+needle:
+  contexts:
+  - 4096
+  - 16384
+  depths:
+  - 0.0
+  - 0.25
+  - 0.5
+  - 0.75
+  - 1.0
+  samples: 2
+  max_new_tokens: 20
+  methods:
+  - full_fp16
+ppl:
+  lengths:
+  - 4096
+  - 16384
+  segments: 1
+  chunk: 256
+  bos: true
+followup:
+  contexts:
+  - 4096
+  - 16384
+  pairs:
+  - - 0.2
+    - 0.6
+  - - 0.6
+    - 0.2
+  - - 0.3
+    - 0.8
+  - - 0.8
+    - 0.3
+  samples: 4
+  max_new_tokens: 20
+  methods:
+  - full_fp16
+ruler:
+  lengths:
+  - 4096
+  - 16384
+  per_task: 6
+  methods:
+  - full_fp16
+  - snapkv_style_r0.125
+  - u2_cap125_qa
+  - q4_25_i2_cap125
+  - sq50_i3
+  - snapkv_style_r0.25
+  mode: recall
+  recall_tokens: 128
+eviction:
+  policies:
+  - snapkv
+  ratios:
+  - 0.25
+  - 0.125
+  - 0.0625
+  sink_tokens: 4
+  prefill_chunk: 256
+  snapkv_window: 128
+  snapkv_kernel: 5
+phase2:
+  page: 32
+  residual: 32
+  methods:
+  - name: u3
+    policy: uniform
+    bits: 3
+    nominal_bytes: 0.25
+  - name: u2
+    policy: uniform
+    bits: 2
+    nominal_bytes: 0.1875
+  - name: q16_5_4_20_i2
+    policy: tiered
+    tiers:
+    - - 16
+      - 0.05
+    - - 4
+      - 0.2
+    low_bits: 2
+    signal: snapkv
+    nominal_bytes: 0.253
+  - name: q4_50_i2
+    policy: tiered
+    tiers:
+    - - 4
+      - 0.5
+    low_bits: 2
+    signal: snapkv
+    nominal_bytes: 0.25
+  - name: q16_5_i2_cap125
+    policy: tiered
+    tiers:
+    - - 16
+      - 0.05
+    low_bits: 2
+    cap: 0.125
+    signal: snapkv
+    nominal_bytes: 0.125
+  - name: q4_25_i2_cap125
+    policy: tiered
+    tiers:
+    - - 4
+      - 0.25
+    low_bits: 2
+    cap: 0.125
+    signal: snapkv
+    nominal_bytes: 0.125
+  - name: u2_cap125_qa
+    policy: uniform
+    bits: 2
+    cap: 0.125
+    signal: snapkv
+    nominal_bytes: 0.125
+  - name: sq75_i3
+    policy: snapkv
+    keep: 0.75
+    bits: 3
+    nominal_bytes: 0.1875
+  - name: sq50_i3
+    policy: snapkv
+    keep: 0.5
+    bits: 3
+    nominal_bytes: 0.125
+  - name: sq25_i3
+    policy: snapkv
+    keep: 0.25
+    bits: 3
+    nominal_bytes: 0.0625

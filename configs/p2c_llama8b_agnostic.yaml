@@ -1,0 +1,129 @@
+# Phase 2c (unsloth/Llama-3.1-8B-Instruct, RULER, mode=agnostic): what happens when the cache is compressed BEFORE the question is read.
+#   agnostic: same prompts as phase 2b; question-dependent scorers (SnapKV windows, question-aware tiers, hybrids)
+#             score with the last tokens of the CONTEXT. FP16/uniform results are identical to phase 2b (not re-run).
+#   probe:    a fixed generic instruction (kvstudy.workloads.ruler.PROBE) sits between context and question and is the
+#             observation window (task-guide / pseudo-query idea). Prompts change, so FP16/uniform anchors are re-run.
+# Method names keep their phase-2b meaning; "qa" in a name now means "SnapKV-scored", not "sees the question".
+run_name: p2c_llama8b_agnostic
+model: unsloth/Llama-3.1-8B-Instruct
+revision: 4699cc75b550f9c6f3173fb80f4703b62d946aa5
+model_family: llama
+fallback_models: []
+dtype: float16
+attn: sdpa
+attn_patch: true
+vram_fraction: 0.9
+device: cuda
+seed: 0
+model_check: false
+context_priority:
+- 4096
+- 16384
+- 30720
+- 32768
+sweep:
+  contexts:
+  - 4096
+  batches:
+  - 1
+  decode_tokens: 8
+  trials: 1
+needle:
+  contexts:
+  - 4096
+  - 16384
+  depths:
+  - 0.0
+  - 0.25
+  - 0.5
+  - 0.75
+  - 1.0
+  samples: 2
+  max_new_tokens: 20
+  methods:
+  - full_fp16
+ppl:
+  lengths:
+  - 4096
+  - 16384
+  segments: 1
+  chunk: 256
+  bos: true
+followup:
+  contexts:
+  - 4096
+  pairs:
+  - - 0.2
+    - 0.6
+  - - 0.6
+    - 0.2
+  - - 0.3
+    - 0.8
+  - - 0.8
+    - 0.3
+  samples: 3
+  max_new_tokens: 20
+  methods:
+  - full_fp16
+ruler:
+  lengths:
+  - 4096
+  - 16384
+  per_task: 6
+  methods:
+  - snapkv_style_r0.25
+  - snapkv_style_r0.125
+  - q4_50_i2
+  - u2_cap125_qa
+  - q4_25_i2_cap125
+  - sq50_i3
+  - sq25_i3
+  mode: agnostic
+eviction:
+  policies:
+  - snapkv
+  ratios:
+  - 0.25
+  - 0.125
+  - 0.0625
+  sink_tokens: 4
+  prefill_chunk: 256
+  snapkv_window: 32
+  snapkv_kernel: 5
+phase2:
+  page: 32
+  residual: 32
+  methods:
+  - name: q4_50_i2
+    policy: tiered
+    tiers:
+    - - 4
+      - 0.5
+    low_bits: 2
+    signal: snapkv
+    nominal_bytes: 0.25
+  - name: u2_cap125_qa
+    policy: uniform
+    bits: 2
+    cap: 0.125
+    signal: snapkv
+    nominal_bytes: 0.125
+  - name: sq50_i3
+    policy: snapkv
+    keep: 0.5
+    bits: 3
+    nominal_bytes: 0.125
+  - name: sq25_i3
+    policy: snapkv
+    keep: 0.25
+    bits: 3
+    nominal_bytes: 0.0625
+  - name: q4_25_i2_cap125
+    policy: tiered
+    tiers:
+    - - 4
+      - 0.25
+    low_bits: 2
+    cap: 0.125
+    signal: snapkv
+    nominal_bytes: 0.125
